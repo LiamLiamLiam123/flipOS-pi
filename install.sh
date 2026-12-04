@@ -6,19 +6,20 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")" && pwd)"
 
 apt-get update
-# required packages
+# required packages (install aborts here if any is missing, so you never end up without Kodi)
 apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl rtl-sdr alsa-utils ffmpeg gnupg \
+  kodi cage xwayland cec-utils \
   python3-spidev python3-pil python3-numpy python3-gpiozero python3-lgpio fonts-dejavu-core
 
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
-for p in cage xwayland cec-utils kodi lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
+for p in lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
   if apt-cache show "$p" >/dev/null 2>&1; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
 apt-get install -y $OPT || echo "WARNING: some desktop/media packages failed to install"
 [ -n "$SKIP" ] && echo "Not available on this release (skipped):$SKIP"
 dpkg -s lightdm >/dev/null 2>&1 || echo "WARNING: lightdm missing - HDMI desktop will not work"
-dpkg -s kodi >/dev/null 2>&1 || echo "WARNING: kodi missing - HDMI Kodi will not work"
+for p in kodi cage xwayland; do dpkg -s "$p" >/dev/null 2>&1 || { echo "ERROR: $p did not install"; exit 1; }; done
 
 if [ "${PLEX:-0}" = 1 ]; then
   curl -fsSL https://downloads.plex.tv/plex-keys/PlexSign.key | gpg --dearmor -o /usr/share/keyrings/plex.gpg
