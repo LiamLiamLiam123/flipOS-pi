@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
+import json, os, re, subprocess, threading
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+UI = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ui')
+PORT = int(os.environ.get('FLIPOS_PORT', 8080))
+TOKEN = open('/etc/flipos/token').read().strip() if os.path.exists('/etc/flipos/token') else None
+ARG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$')   # hosts / CIDRs / ifaces only
+sdr_lock, sdr_procs = threading.Lock(), []
+
+def sh(cmd, t=20, inp=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=t, input=inp)
+        return (r.stdout + r.stderr).strip()
+    except FileNotFoundError: return cmd[0] + ': not installed'
+    except subprocess.TimeoutExpired: return 'timed out'
+
+def rd(p, d=''):
+    try: return open(p).read().strip()
+    except OSError: return d
+
+def watts():  # estimated from the Pi 5 PMIC rails
+    o = sh(['vcgencmd', 'pmic_read_adc']); cur, vol = {}, {}
+    for m in re.finditer(r'(\w+?)_([AV]) (?:current|volt)\(\d+\)=([\d.]+)', o):
+        (cur if m[2] == 'A' else vol)[m[1]] = float(m[3])
+    return round(sum(cur[k] * vol[k] for k in cur if k in vol and k != 'EXT5V'), 2) if cur else 0
+
+def status():
+    mem = dict(re.findall(r'(\w+):\s+(\d+)', rd('/proc/meminfo')))
+    used = 100 - 100 * int(mem.get('MemAvailable', 1)) / max(1, int(mem.get('MemTotal', 1)))
+    return dict(host=os.uname().nodename, ip=sh(['hostname', '-I']).split(' ')[0],
+                temp=int(rd('/sys/class/thermal/thermal_zone0/temp', '0')) / 1000,
+                load=os.getloadavg()[0], mem=round(used), watts=watts())
+
+# ---- 1. WiFi router: wlan0 = uplink (STA), downstream = eth0 or a virtual AP on the same radio
+def router(d):
+    for c in ('flipos-lan', 'flipos-ap'): sh(['nmcli', 'con', 'delete', c])
+    sh(['iw', 'dev', 'ap0', 'del'])
+    if d.get('action') == 'stop': return 'Router stopped'
+    out = []
+    if d.get('up_ssid'):
+        a = ['nmcli', 'dev', 'wifi', 'connect', d['up_ssid'], 'ifname', 'wlan0']
+        if d.get('up_pass'): a += ['password', d['up_pass']]
+        out.append(sh(a, 45))
+    if d.get('down', 'eth0') == 'eth0':
+        out.append(sh(['nmcli', 'con', 'add', 'type', 'ethernet', 'ifname', 'eth0', 'con-name', 'flipos-lan',
+                       'ipv4.method', 'shared', 'ipv4.addresses', '192.168.50.1/24']))
+        out.append(sh(['nmcli', 'con', 'up', 'flipos-lan']))
+    else:
+        pw = d.get('ap_pass') or ''
+        if len(pw) < 8: return 'Error: AP password must be 8+ chars'
+        ch = re.search(r'channel (\d+)', sh(['iw', 'dev', 'wlan0', 'info']))
+        sh(['iw', 'dev', 'wlan0', 'interface', 'add', 'ap0', 'type', '__ap'])
+        a = ['nmcli', 'con', 'add', 'type', 'wifi', 'ifname', 'ap0', 'con-name', 'flipos-ap',
+             'ssid', d.get('ap_ssid') or 'FlipOS', '802-11-wireless.mode', 'ap', 'ipv4.method', 'shared',
+             'ipv4.addresses', '192.168.51.1/24', 'wifi-sec.key-mgmt', 'wpa-psk', 'wifi-sec.psk', pw]
+        if ch:  # AP must share the uplink's channel (single radio)
+            n = int(ch[1]); a += ['802-11-wireless.band', 'a' if n > 14 else 'bg', '802-11-wireless.channel', str(n)]
+        out += [sh(a), sh(['nmcli', 'con', 'up', 'flipos-ap'], 30)]
+    return '\n'.join(o for o in out if o)
+
+# ---- 2. SDR: rtl_fm -> ffmpeg -> mp3 stream to the browser
+def kill_sdr():
+    for p in sdr_procs: p.kill()
+    sdr_procs.clear()
+
+def stream_sdr(h, q):
+    try: f = float(q['f'][0]); m = q.get('m', ['wbfm'])[0]
+    except (KeyError, ValueError): return h.send_error(400)
+    if not 0.5 <= f <= 1766 or m not in ('wbfm', 'fm', 'am', 'usb', 'lsb'): return h.send_error(400)
+    with sdr_lock:
+        kill_sdr()
+        try:
+            rf = subprocess.Popen(['rtl_fm', '-f', f'{f}M', '-M', m, '-s', '170k' if m == 'wbfm' else '24k', '-r', '48k']
+                                  + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            ff = subprocess.Popen(['ffmpeg', '-loglevel', 'quiet', '-f', 's16le', '-ar', '48000', '-ac', '1', '-i', '-',
+                                   '-f', 'mp3', '-b:a', '96k', '-'], stdin=rf.stdout, stdout=subprocess.PIPE)
+        except FileNotFoundError: return h.send_error(503, 'rtl-sdr/ffmpeg not installed')
+        rf.stdout.close(); mine = [rf, ff]; sdr_procs[:] = mine
+    h.send_response(200); h.send_header('Content-Type', 'audio/mpeg'); h.send_header('Cache-Control', 'no-store'); h.end_headers()
+    try:
+        while True:
+            c = os.read(ff.stdout.fileno(), 4096)
+            if not c: break
+            h.wfile.write(c)
+    except OSError: pass
+    finally:
+        with sdr_lock:
+            if sdr_procs == mine: kill_sdr()
+
+# ---- 3. Network multitool
+TOOLS = {'ping': ['ping', '-c', '4', '-W', '2'], 'trace': ['traceroute', '-m', '15', '-w', '2'],
+         'dns': ['dig', '+short'], 'whois': ['whois'], 'speed': ['iperf3', '-t', '5', '-c']}
+NOARG = {'myip': ['curl', '-s', '-m', '6', 'https://ifconfig.me'], 'ifaces': ['ip', '-br', 'addr'],
+         'routes': ['ip', 'route'], 'neigh': ['ip', 'neigh']}
+def tool(d):
+    n, a = d.get('name'), d.get('arg', '')
+    if n in NOARG: return sh(NOARG[n])
+    if n in TOOLS and ARG.match(a): return sh(TOOLS[n] + [a], 60) or '(no answer)'
+    return 'bad request'
+
+# ---- 4. Network scanner (active: nmap)
+def scan(d):
+    t = d.get('target') or (re.search(r'^(\d+\.\d+\.\d+\.\d+/\d+)', sh(['ip', '-4', 'route', 'show', 'scope', 'link']), re.M) or [''])[0]
+    if not ARG.match(t or ''): return 'bad or unknown target'
+    if d.get('kind') == 'ports': return sh(['nmap', '-F', '-sV', '--version-light', t], 240)
+    return sh(['nmap', '-sn', t], 120)
+
+# ---- 5/6. Desktop mode + TV media box
+def desktop(d):
+    if d.get('action') == 'start':
+        sh(['systemctl', 'stop', 'flipos-kiosk']); return sh(['systemctl', 'start', 'lightdm']) or 'Desktop started on HDMI'
+    sh(['systemctl', 'stop', 'lightdm']); sh(['systemctl', 'start', 'flipos-kiosk']); return 'Back to FlipOS UI'
+
+def media(d):
+    a = d.get('action')
+    if a == 'kodi': return sh(['systemctl', 'start', 'flipos-kodi']) or 'Kodi started on HDMI'
+    if a == 'plex': return sh(['systemctl', 'start', 'plexmediaserver']) or 'Plex server up: port 32400 /web'
+    if a == 'stop':
+        sh(['systemctl', 'stop', 'flipos-kodi', 'plexmediaserver']); sh(['systemctl', 'start', 'flipos-kiosk']); return 'Media stopped'
+    cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
+    return (sh(['cec-client', '-s', '-d', '1'], 15, cmd) or 'sent') if cmd else 'bad request'
+
+# ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
+def fox(q):
+    ifs = [i for i in re.findall(r'Interface (\w+)', sh(['iw', 'dev'])) if not i.startswith('ap')]
+    i = (q.get('iface') or [''])[0] or (ifs[-1] if ifs else 'wlan0')
+    if not ARG.match(i): return {'aps': []}
+    aps = []
+    for b in re.split(r'\nBSS ', '\n' + sh(['iw', 'dev', i, 'scan'], 25))[1:]:
+        m, s, n = re.match(r'([0-9a-f:]{17})', b), re.search(r'signal: (-?[\d.]+)', b), re.search(r'SSID: (.*)', b)
+        if m and s: aps.append({'bssid': m[1], 'ssid': n[1] if n else '', 'rssi': round(float(s[1]))})
+    return {'iface': i, 'aps': aps}
+
+def power(d):
+    return sh(['systemctl', 'reboot' if d.get('action') == 'reboot' else 'poweroff']) or 'ok'
+
+POST = {'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def authed(self, q):
+        o = self.headers.get('Origin')
+        if o and urlparse(o).netloc != self.headers.get('Host'): return False   # CSRF guard
+        if self.client_address[0] in ('127.0.0.1', '::1'): return True
+        return bool(TOKEN) and (self.headers.get('X-Token') == TOKEN or q.get('token', [''])[0] == TOKEN)
+    def js(self, o):
+        b = json.dumps(o).encode(); self.send_response(200)
+        self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path.startswith(('/api/', '/sdr/')):
+            if not self.authed(q): return self.send_error(403)
+            if u.path == '/sdr/stream.mp3': return stream_sdr(self, q)
+            if u.path == '/api/status': return self.js(status())
+            if u.path == '/api/fox': return self.js(fox(q))
+            return self.send_error(404)
+        p = os.path.normpath(os.path.join(UI, u.path.lstrip('/') or 'index.html'))
+        if not p.startswith(UI) or not os.path.isfile(p): return self.send_error(404)
+        b = open(p, 'rb').read(); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if not self.authed(q) or not u.path.startswith('/api/') or u.path[5:] not in POST: return self.send_error(403)
+        try: d = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or '{}')
+        except ValueError: return self.send_error(400)
+        self.js({'out': POST[u.path[5:]](d)})
+
+if __name__ == '__main__':
+    print(f'flipd on :{PORT}'); ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
