@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
-import json, os, re, subprocess, threading
+import glob, json, os, re, subprocess, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -110,17 +110,52 @@ def scan(d):
     return sh(['nmap', '-sn', t], 120)
 
 # ---- 5/6. Desktop mode + TV media box
-def desktop(d):
-    if d.get('action') == 'start':
-        sh(['systemctl', 'stop', 'flipos-kiosk']); return sh(['systemctl', 'start', 'lightdm']) or 'Desktop started on HDMI'
-    sh(['systemctl', 'stop', 'lightdm']); sh(['systemctl', 'start', 'flipos-kiosk']); return 'Back to FlipOS UI'
+HDMI_MODE = '/etc/flipos/hdmi.mode'   # desktop | kodi | off
+def hdmi_connected():
+    return any(rd(p) == 'connected' for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'))
+
+def hdmi_apply():
+    mode = rd(HDMI_MODE, 'desktop')
+    if not hdmi_connected() or mode == 'off': sh(['systemctl', 'stop', 'flipos-kodi', 'lightdm'])
+    elif mode == 'kodi': sh(['systemctl', 'stop', 'lightdm']); sh(['systemctl', 'start', 'flipos-kodi'])
+    else: sh(['systemctl', 'stop', 'flipos-kodi']); sh(['systemctl', 'start', 'lightdm'])
+
+def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
+    last = None
+    while True:
+        cur = (hdmi_connected(), rd(HDMI_MODE, 'desktop'))
+        if cur != last: last = cur; hdmi_apply()
+        time.sleep(2)
+
+def hdmi(d):
+    m = d.get('mode')
+    if m not in ('desktop', 'kodi', 'off'): return 'bad mode'
+    try: open(HDMI_MODE, 'w').write(m)
+    except OSError as e: return f'cannot save: {e}'
+    return f'HDMI mode: {m}' + ('' if hdmi_connected() else ' (no monitor plugged in yet)')
+
+def desktop(d): return hdmi({'mode': 'desktop' if d.get('action') == 'start' else 'off'})
+
+def sdr(d):  # play SDR audio on the Pi itself (HDMI audio / USB sound card)
+    with sdr_lock:
+        kill_sdr()
+        if d.get('action') != 'start': return 'SDR stopped'
+        try: f = float(d['freq']); m = d.get('mode', 'wbfm')
+        except (KeyError, ValueError): return 'bad frequency'
+        if not 0.5 <= f <= 1766 or m not in ('wbfm', 'fm', 'am', 'usb', 'lsb'): return 'bad frequency/mode'
+        try:
+            rf = subprocess.Popen(['rtl_fm', '-f', f'{f}M', '-M', m, '-s', '170k' if m == 'wbfm' else '24k', '-r', '48k']
+                                  + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            ap = subprocess.Popen(['aplay', '-q', '-r', '48000', '-f', 'S16_LE', '-t', 'raw', '-c', '1', '-'], stdin=rf.stdout)
+        except FileNotFoundError: return 'rtl-sdr / alsa-utils not installed'
+        rf.stdout.close(); sdr_procs[:] = [rf, ap]
+    return f'Playing {f} MHz {m}'
 
 def media(d):
     a = d.get('action')
-    if a == 'kodi': return sh(['systemctl', 'start', 'flipos-kodi']) or 'Kodi started on HDMI'
+    if a == 'kodi': return hdmi({'mode': 'kodi'})
     if a == 'plex': return sh(['systemctl', 'start', 'plexmediaserver']) or 'Plex server up: port 32400 /web'
-    if a == 'stop':
-        sh(['systemctl', 'stop', 'flipos-kodi', 'plexmediaserver']); sh(['systemctl', 'start', 'flipos-kiosk']); return 'Media stopped'
+    if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
     cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
     return (sh(['cec-client', '-s', '-d', '1'], 15, cmd) or 'sent') if cmd else 'bad request'
 
@@ -138,7 +173,7 @@ def fox(q):
 def power(d):
     return sh(['systemctl', 'reboot' if d.get('action') == 'reboot' else 'poweroff']) or 'ok'
 
-POST = {'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
+POST = {'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -170,4 +205,5 @@ class H(BaseHTTPRequestHandler):
         self.js({'out': POST[u.path[5:]](d)})
 
 if __name__ == '__main__':
+    if os.path.exists(HDMI_MODE): threading.Thread(target=hdmi_watch, daemon=True).start()
     print(f'flipd on :{PORT}'); ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()

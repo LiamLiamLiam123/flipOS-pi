@@ -3,27 +3,32 @@
 A Flipper One–style multi-tool UI (modelled on FlipCTL: 256×144 LCD look, 4 adaptive soft keys + D-pad) and
 control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your network.
 
-## Install
-1. Flash **Raspberry Pi OS 64-bit with desktop**, boot, connect to the internet.
-2. `sudo ./install.sh`  (add `PLEX=1` for Plex Media Server)
-3. Open `http://flipos.local:8080/?token=<printed token>` from another device. On the Pi itself no token is needed.
-Preview the UI without a Pi: open `ui/index.html` (demo mode with fake data).
+## How it works
+- **Main UI = the SPI screen on the GPIO header** (`flipdisplay.py`: ST7789 or ILI9341, GPIO buttons as D-pad + soft keys).
+- **Plug in HDMI → Kodi or the desktop appears** (pick which in *HDMI / Media* on the device; default desktop). Unplug → it stops.
+- Optional web UI for remote control at `http://flipos.local:8080/?token=...` (typing passwords is much easier there).
+
+## Install (on Raspberry Pi OS 64-bit)
+1. `sudo ./install.sh` (add `PLEX=1` for Plex), edit `/etc/flipos/display.json` (screen driver/size, pins) and `sudo reboot`.
+2. Wire the screen to SPI0 + the pins in `display.json` (defaults: DC 25, RST 27, BL 18; buttons to GND on GPIO 5/6/16/24 = up/down/left/right, 26 run, 20 esc, 21 edit, 19 view).
+3. Text prompts on the device use a character wheel: Up/Down = change char, Right = next char, Left = delete, Run = OK.
+- Test the screen UI with no hardware: `FLIPDISPLAY_SIM=1 python3 flipdisplay.py` (writes `/tmp/flipdisplay.png`; keys w a s d r e v q).
+- Supported panels: ST7789 and ILI9341 over SPI. Not supported: Waveshare 3.5" ILI9486 "RPi LCD" style panels.
 
 ## Apps
 | App | How it works |
 |---|---|
 | WiFi Router | wlan0 = uplink (STA); shares to eth0 via NetworkManager, or a virtual AP `ap0` on the same radio/channel |
-| SDR Radio | `rtl_fm` → `ffmpeg` → MP3 stream played in the UI (RTL-SDR dongle on USB) |
+| SDR Radio | `rtl_fm` → audio on the Pi (HDMI / USB sound card); the web UI streams it to the browser instead (RTL-SDR dongle on USB) |
 | Network Multitool | ping, traceroute, DNS, whois, public IP, interfaces, routes, ARP, iperf3 |
 | Network Scanner | nmap host discovery + port/service scan (passive sensor not implemented) |
-| Desktop Mode | stops the kiosk and starts the Pi desktop on HDMI; keyboard/mouse on USB-A |
-| TV Media Box | Kodi (cage) or Plex Media Server, plus HDMI-CEC TV on/standby/active-source |
+| HDMI / Media | what appears when a monitor is plugged in (desktop or Kodi); Plex server; HDMI-CEC TV on/standby/active-source |
 | Fox Hunt | RSSI of an AP via `iw scan`, Geiger-style beeps that speed up as you get closer |
 | Power Meter | estimated watts from the Pi 5 PMIC (`vcgencmd pmic_read_adc`), temp, load |
 
 ## Differences from the real Flipper One (hardware limits)
-- **No built-in LCD / RP2350 co-processor / boot menu** – UI is on HDMI or a browser.
-- **Pi 5 USB-C is power-only**: no DisplayPort Alt Mode and no USB-gadget "one cable" mode. Desktop mode uses micro-HDMI + USB-A.
+- **No RP2350 co-processor / boot menu** – the GPIO screen UI only runs once Linux has booted.
+- **Pi 5 USB-C is power-only**: no DisplayPort Alt Mode and no USB-gadget "one cable" mode. Desktop uses micro-HDMI + USB-A.
 - **HDMI tops out at 4Kp60** (not 4K120).
 - **Built-in WiFi has no monitor mode/injection.** Fox Hunt works with scan RSSI; for monitor mode add a MediaTek MT7921U USB adapter (what Flipper One uses).
 - Pi OS has vendor kernel/blobs – not the mainline/no-blob setup of Flipper One.
