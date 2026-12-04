@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # FlipOS installer for Raspberry Pi 5: SPI screen on the GPIO header = main UI; HDMI plug-in = Kodi or desktop.
-# Start from Raspberry Pi OS (64-bit), then:  sudo ./install.sh   (PLEX=1 sudo ./install.sh to add Plex)
+# Start from Raspberry Pi OS (64-bit), then:  sudo ./install.sh   (Plex is included; PLEX=0 sudo ./install.sh to skip it)
 set -euo pipefail
 [ "$EUID" -eq 0 ] || { echo "Run with sudo"; exit 1; }
 SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -21,11 +21,17 @@ apt-get install -y $OPT || echo "WARNING: some desktop/media packages failed to 
 dpkg -s lightdm >/dev/null 2>&1 || echo "WARNING: lightdm missing - HDMI desktop will not work"
 for p in kodi cage xwayland; do dpkg -s "$p" >/dev/null 2>&1 || { echo "ERROR: $p did not install"; exit 1; }; done
 
-if [ "${PLEX:-0}" = 1 ]; then
-  curl -fsSL https://downloads.plex.tv/plex-keys/PlexSign.key | gpg --dearmor -o /usr/share/keyrings/plex.gpg
-  echo "deb [signed-by=/usr/share/keyrings/plex.gpg] https://downloads.plex.tv/repo/deb public main" > /etc/apt/sources.list.d/plexmediaserver.list
-  apt-get update && apt-get install -y plexmediaserver
-  systemctl disable plexmediaserver; systemctl stop plexmediaserver 2>/dev/null || true
+# Plex Media Server (installed by default; skip with PLEX=0 sudo ./install.sh). A Plex failure never aborts the install.
+if [ "${PLEX:-1}" = 1 ]; then
+  {
+    rm -f /etc/apt/sources.list.d/plexmediaserver.list /usr/share/keyrings/plex.gpg &&
+    install -d -m 755 /etc/apt/keyrings &&
+    curl -fsSL https://downloads.plex.tv/plex-keys/PlexSign.v2.key | gpg --yes --dearmor -o /etc/apt/keyrings/plexmediaserver.v2.gpg &&
+    echo "deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main" | tee /etc/apt/sources.list.d/plex.list &&
+    apt-get update &&
+    apt-get install -y plexmediaserver &&
+    { systemctl disable --now plexmediaserver 2>/dev/null || systemctl disable plexmediaserver; }
+  } || echo "WARNING: Plex install failed - re-run later, or skip it with PLEX=0"
 fi
 
 id flip &>/dev/null || useradd -m -G video,render,input,audio,plugdev flip
@@ -88,7 +94,7 @@ systemctl set-default multi-user.target
 systemctl disable lightdm 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable flipos-daemon flipos-display
-[ -d /run/systemd/system ] && systemctl start flipos-daemon flipos-display || true
+[ -d /run/systemd/system ] && systemctl restart flipos-daemon flipos-display || true   # restart so re-running the installer applies updates
 
 echo; echo "FlipOS installed. Edit /etc/flipos/display.json to match your screen/buttons, then: sudo reboot"
 echo "Web UI (optional, from another device): http://flipos.local:8080/?token=$(cat /etc/flipos/token)"

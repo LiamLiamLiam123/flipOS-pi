@@ -35,31 +35,43 @@ def status():
                 load=os.getloadavg()[0], mem=round(used), watts=watts())
 
 # ---- 1. WiFi router: wlan0 = uplink (STA), downstream = eth0 or a virtual AP on the same radio
+def nm_names(*a): return sh(['nmcli', '-t', '-f', 'NAME', 'con', 'show', *a]).splitlines()
+
 def router(d):
     for c in ('flipos-lan', 'flipos-ap'): sh(['nmcli', 'con', 'delete', c])
     sh(['iw', 'dev', 'ap0', 'del'])
-    if d.get('action') == 'stop': return 'Router stopped'
-    out = []
-    if d.get('up_ssid'):
-        a = ['nmcli', 'dev', 'wifi', 'connect', d['up_ssid'], 'ifname', 'wlan0']
-        if d.get('up_pass'): a += ['password', d['up_pass']]
-        out.append(sh(a, 45))
+    if d.get('action') == 'stop': return 'Router stopped\nRESULT: OFF'
+    out, up = [], d.get('up_ssid')
+    if up and sh(['nmcli', '-t', '-f', 'GENERAL.CONNECTION', 'dev', 'show', 'wlan0']).split(':', 1)[-1].strip() != up:
+        if up in nm_names():  # saved profile (e.g. set up in Imager) -> no password needed
+            out.append(sh(['nmcli', 'con', 'up', 'id', up, 'ifname', 'wlan0'], 45))
+        elif d.get('up_pass'):
+            out.append(sh(['nmcli', 'dev', 'wifi', 'connect', up, 'password', d['up_pass'], 'ifname', 'wlan0'], 45))
+        else:
+            return f'Error: uplink "{up}" needs a password.\nLeave Uplink SSID empty to use the WiFi the Pi is already on.\nRESULT: OFF'
     if d.get('down', 'eth0') == 'eth0':
-        out.append(sh(['nmcli', 'con', 'add', 'type', 'ethernet', 'ifname', 'eth0', 'con-name', 'flipos-lan',
+        out.append(sh(['nmcli', 'con', 'add', 'type', 'ethernet', 'ifname', 'eth0', 'con-name', 'flipos-lan', 'connection.autoconnect', 'no',
                        'ipv4.method', 'shared', 'ipv4.addresses', '192.168.50.1/24']))
         out.append(sh(['nmcli', 'con', 'up', 'flipos-lan']))
     else:
         pw = d.get('ap_pass') or ''
-        if len(pw) < 8: return 'Error: AP password must be 8+ chars'
+        if len(pw) < 8: return 'Error: AP password must be 8+ chars\nRESULT: OFF'
         ch = re.search(r'channel (\d+)', sh(['iw', 'dev', 'wlan0', 'info']))
-        sh(['iw', 'dev', 'wlan0', 'interface', 'add', 'ap0', 'type', '__ap'])
-        a = ['nmcli', 'con', 'add', 'type', 'wifi', 'ifname', 'ap0', 'con-name', 'flipos-ap',
+        r = sh(['iw', 'dev', 'wlan0', 'interface', 'add', 'ap0', 'type', '__ap'])
+        if r: out.append('iw: ' + r)
+        for _ in range(12):  # NetworkManager needs a moment to notice the new interface
+            if 'ap0' in sh(['nmcli', '-t', '-f', 'DEVICE', 'dev']).splitlines(): break
+            time.sleep(.5)
+        else: return '\n'.join(out + ['Error: could not create the ap0 interface (WiFi chip may not allow AP + client together).', 'Use Downstream = eth0 instead.', 'RESULT: OFF'])
+        sh(['nmcli', 'dev', 'set', 'ap0', 'managed', 'yes'])
+        a = ['nmcli', 'con', 'add', 'type', 'wifi', 'ifname', 'ap0', 'con-name', 'flipos-ap', 'connection.autoconnect', 'no',
              'ssid', d.get('ap_ssid') or 'FlipOS', '802-11-wireless.mode', 'ap', 'ipv4.method', 'shared',
              'ipv4.addresses', '192.168.51.1/24', 'wifi-sec.key-mgmt', 'wpa-psk', 'wifi-sec.psk', pw]
         if ch:  # AP must share the uplink's channel (single radio)
             n = int(ch[1]); a += ['802-11-wireless.band', 'a' if n > 14 else 'bg', '802-11-wireless.channel', str(n)]
         out += [sh(a), sh(['nmcli', 'con', 'up', 'flipos-ap'], 30)]
-    return '\n'.join(o for o in out if o)
+    on = bool({'flipos-lan', 'flipos-ap'} & set(nm_names('--active')))
+    return '\n'.join(o for o in out if o) + f'\nRESULT: {"ON" if on else "OFF"}'
 
 # ---- 2. SDR: rtl_fm -> ffmpeg -> mp3 stream to the browser
 def kill_sdr():
@@ -114,7 +126,11 @@ HDMI_MODE = '/etc/flipos/hdmi.mode'   # desktop | kodi | off
 def hdmi_connected():
     return any(rd(p) == 'connected' for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'))
 
+hdmi_lock = threading.Lock()
 def hdmi_apply():
+    with hdmi_lock: _hdmi_apply()
+
+def _hdmi_apply():
     mode = rd(HDMI_MODE, 'desktop')
     if not hdmi_connected() or mode == 'off': sh(['systemctl', 'stop', 'flipos-kodi', 'lightdm'])
     elif mode == 'kodi': sh(['systemctl', 'stop', 'lightdm']); sh(['systemctl', 'start', 'flipos-kodi'])
@@ -132,6 +148,7 @@ def hdmi(d):
     if m not in ('desktop', 'kodi', 'off'): return 'bad mode'
     try: open(HDMI_MODE, 'w').write(m)
     except OSError as e: return f'cannot save: {e}'
+    threading.Thread(target=hdmi_apply, daemon=True).start()   # always apply now, even if the mode is unchanged (e.g. Kodi was closed)
     return f'HDMI mode: {m}' + ('' if hdmi_connected() else ' (no monitor plugged in yet)')
 
 def desktop(d): return hdmi({'mode': 'desktop' if d.get('action') == 'start' else 'off'})
@@ -202,6 +219,7 @@ class H(BaseHTTPRequestHandler):
         if not self.authed(q) or not u.path.startswith('/api/') or u.path[5:] not in POST: return self.send_error(403)
         try: d = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or '{}')
         except ValueError: return self.send_error(400)
+        print('POST', u.path, flush=True)   # shows in: journalctl -u flipos-daemon
         self.js({'out': POST[u.path[5:]](d)})
 
 if __name__ == '__main__':

@@ -18,7 +18,7 @@ for d in dev dev/pts proc sys; do mount --bind "/$d" "$M/$d"; done
 cp /etc/resolv.conf "$M/etc/resolv.conf"
 printf '#!/bin/sh\nexit 101\n' > "$M/usr/sbin/policy-rc.d"; chmod +x "$M/usr/sbin/policy-rc.d"
 mkdir -p "$M/tmp/flipos-src"; rsync -a --exclude build --exclude .git "$ROOT/" "$M/tmp/flipos-src/"
-chroot "$M" /bin/bash -c "cd /tmp/flipos-src && IMAGE_BUILD=1 PLEX=${PLEX:-0} ./install.sh"
+chroot "$M" /bin/bash -c "cd /tmp/flipos-src && IMAGE_BUILD=1 PLEX=${PLEX:-1} ./install.sh"
 chroot "$M" dpkg -s kodi cage xwayland lightdm >/dev/null || { echo "ERROR: kodi/cage/xwayland/lightdm missing in image"; exit 1; }
 rm -rf "$M/tmp/flipos-src" "$M/usr/sbin/policy-rc.d" "$M/usr/bin/qemu-aarch64-static"; chroot "$M" apt-get clean || true
 cleanup; trap - EXIT

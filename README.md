@@ -9,7 +9,7 @@ control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your netw
 - Optional web UI for remote control at `http://flipos.local:8080/?token=...` (typing passwords is much easier there).
 
 ## Install (on Raspberry Pi OS 64-bit)
-1. `sudo ./install.sh` (add `PLEX=1` for Plex), edit `/etc/flipos/display.json` (screen driver/size, pins) and `sudo reboot`.
+1. `sudo ./install.sh` (Plex is included; `PLEX=0` skips it), edit `/etc/flipos/display.json` (screen driver/size, pins) and `sudo reboot`.
 2. Wire the screen to SPI0 + the pins in `display.json` (defaults: DC 25, RST 27, BL 18; buttons to GND on GPIO 5/6/16/24 = up/down/left/right, 26 run, 20 esc, 21 edit, 19 view).
 3. Text prompts on the device use a character wheel: Up/Down = change char, Right = next char, Left = delete, Run = OK.
 - Test the screen UI with no hardware: `FLIPDISPLAY_SIM=1 python3 flipdisplay.py` (writes `/tmp/flipdisplay.png`; keys w a s d r e v q).
@@ -41,7 +41,7 @@ Only scan/hunt networks and devices you own or have permission to test.
 Written and syntax-checked without a Pi. Most likely to need tweaks: Kodi/cage package names, AP+STA concurrency on `ap0`.
 
 ## Build a flashable .img
-- **Linux/VM:** `sudo ./build-img.sh` → `flipos-pi5.img.xz` (add `PLEX=1` for Plex).
+- **Linux/VM:** `sudo ./build-img.sh` → `flipos-pi5.img.xz` (Plex is included; `PLEX=0` skips it).
 - **No Linux:** push this folder to a GitHub repo → Actions → "Build FlipOS image" → Run workflow → download the artifact.
 - Flash with Raspberry Pi Imager → *Use custom*. Login: user `flip`, password `flipos` (**change it with `passwd`**). SSH is off by default; turn it on in Imager's settings or create an empty `ssh` file on the boot partition.
 - Untested end-to-end: first-boot behaviour of the custom user and the desktop package names may need tweaks.

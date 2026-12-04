@@ -125,7 +125,7 @@ class UI:
             if i == 0:
                 act = 'stop' if c['on'] else 'start'
                 s.out('Router', lambda: api('router', {'action': act, **c}),
-                      lambda r: s.setc('on', act == 'start' and not re.search('error|fail|not installed', r.get('out', ''), re.I)))
+                      lambda r: s.setc('on', 'RESULT: ON' in r.get('out', '')))
             elif i == 3: s.setc('down', 'ap' if c['down'] == 'eth0' else 'eth0')
             else: edit(i)
         return Scr('WiFi Router', rows, k=('Back', 'Edit', '', 'Run'), run=run, edit=edit)

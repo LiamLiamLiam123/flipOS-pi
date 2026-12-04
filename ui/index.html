@@ -83,7 +83,7 @@ const spark=a=>a.map(v=>'▁▂▃▄▅▆▇█'[clamp(Math.floor((v+95)/65*8)
 const router=()=>({title:'WiFi Router',k:['Back','Edit','','Run'],
  rows:()=>[row('Router',cfg.on?'ON':'OFF'),row('Uplink SSID (STA)',cfg.up_ssid||'(current)'),row('Uplink pass',cfg.up_pass?'****':'-'),row('Downstream',cfg.down=='eth0'?'eth0 LAN':'WiFi AP ap0'),row('AP SSID',cfg.ap_ssid),row('AP pass',cfg.ap_pass?'****':'(set me)')],
  async run(i){if(i==0){const v=viewer('Router','Working...');go(v);const r=await api('router',{action:cfg.on?'stop':'start',...cfg});
-   cfg.on=!cfg.on&&!/error|fail|not installed/i.test(r.out||'');save();v.set((r.out||'')+'\nRouter: '+(cfg.on?'ON':'OFF'))}
+   cfg.on=/RESULT: ON/.test(r.out||'');save();v.set(r.out||'')}
   else if(i==3){cfg.down=cfg.down=='eth0'?'ap':'eth0';save()}else this.edit(i)},
  async edit(i){const f=[0,'up_ssid','up_pass',0,'ap_ssid','ap_pass'][i];if(f){const x=await ask(this.rows()[i].l,cfg[f],/pass/.test(f));if(x!=null){cfg[f]=x;save()}draw()}}});
 const PRE=[['FM broadcast',98,'wbfm'],['Airband guard',121.5,'am'],['Marine ch16',156.8,'fm'],['2m ham calling',146.52,'fm']],MODES=['wbfm','fm','am','usb','lsb'];
