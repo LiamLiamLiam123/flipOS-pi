@@ -38,6 +38,7 @@ id flip &>/dev/null || useradd -m -G video,render,input,audio,plugdev flip
 [ -n "${IMAGE_BUILD:-}" ] && echo 'flip:flipos' | chpasswd
 install -d /opt/flipos /etc/flipos
 cp -r "$SRC/flipd.py" "$SRC/flipdisplay.py" "$SRC/ui" /opt/flipos/
+install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
 [ -f /etc/flipos/display.json ] || cp "$SRC/display.example.json" /etc/flipos/display.json
 [ -f /etc/flipos/hdmi.mode ] || echo desktop > /etc/flipos/hdmi.mode      # desktop | kodi | off
 [ -f /etc/flipos/token ] || { head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/flipos/token; chmod 600 /etc/flipos/token; }
