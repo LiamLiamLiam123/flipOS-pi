@@ -11,7 +11,7 @@ control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your netw
 ## Install (on Raspberry Pi OS 64-bit)
 1. `sudo ./install.sh` (Plex is included; `PLEX=0` skips it), edit `/etc/flipos/display.json` (screen driver/size, pins) and `sudo reboot`.
 2. Wire the screen to SPI0 + the pins in `display.json` (defaults: DC 25, RST 27, BL 18; buttons to GND on GPIO 5/6/16/24 = up/down/left/right, 26 run, 20 esc, 21 edit, 19 view).
-3. Text prompts on the device use a character wheel: Up/Down = change char, Right = next char, Left = delete, Run = OK.
+3. Text prompts on the device show an on-screen keyboard: D-pad moves, Run types the key, Edit = delete, View = shift (Aa / #+= for symbols), pick OK to confirm, Esc cancels.
 - Test the screen UI with no hardware: `FLIPDISPLAY_SIM=1 python3 flipdisplay.py` (writes `/tmp/flipdisplay.png`; keys w a s d r e v q).
 - Supported panels: ST7789 and ILI9341 over SPI. Not supported: Waveshare 3.5" ILI9486 "RPi LCD" style panels.
 

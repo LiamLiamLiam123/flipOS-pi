@@ -12,7 +12,10 @@ try: C.update(json.load(open('/etc/flipos/display.json')))
 except (OSError, ValueError): pass
 SIM = bool(os.environ.get('FLIPDISPLAY_SIM'))
 BG, FG, DIM = (0, 0, 0), (255, 130, 0), (92, 46, 0)
-CH = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-_@!#$%&*+=/:'
+KB = {'abc': ['1234567890', 'qwertyuiop', 'asdfghjkl-', 'zxcvbnm._@'],
+      'ABC': ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL-', 'ZXCVBNM._@'],
+      'sym': ['!@#$%^&*()', '[]{}<>/\\|~', '+=_-:;"\'?,', '`.,;:\'"?!%']}
+BOT = [('Aa', 'shift'), ('#+=', 'sym'), ('space', ' '), ('DEL', 'del'), ('OK', 'ok')]
 
 class LCD:
     def __init__(s):
@@ -87,20 +90,29 @@ class UI:
             v.L = s.wrap(r.get('out') or '(no output)'); v.o = 0
             if post: post(r)
         s.bg(fn, done)
-    def ask(s, label, val, cb): s.modal = dict(l=label, b=list(str(val)), cb=cb)
+    def ask(s, label, val, cb): s.modal = dict(l=label, b=list(str(val)), cb=cb, r=0, c=0, page='abc')
     def confirm(s, label, cb): s.modal = dict(l=label, yn=1, cb=cb)
     def modal_key(s, k):
         m = s.modal; b = m.get('b')
         if m.get('yn'):
             if k == 'run': s.modal = None; m['cb']()
             elif k == 'esc': s.modal = None
-        elif k in ('up', 'down'):
-            if b and b[-1] in CH: b[-1] = CH[(CH.index(b[-1]) + (1 if k == 'up' else -1)) % len(CH)]
-            else: b.append('a')
-        elif k == 'right': b.append(b[-1] if b else 'a')
-        elif k == 'left' and b: b.pop()
-        elif k == 'run': s.modal = None; m['cb'](''.join(b))
-        elif k == 'esc': s.modal = None
+        else:  # on-screen keyboard: D-pad moves, Run types, Edit = delete, View = shift, Esc = cancel
+            r, c = m['r'], m['c']
+            def conv(c, r0, r1): return c // 2 if (r0 < 4 and r1 == 4) else c * 2 if (r0 == 4 and r1 < 4) else c
+            if k in ('up', 'down'):
+                nr = (r + (-1 if k == 'up' else 1)) % 5; m['c'] = conv(c, r, nr); m['r'] = nr
+            elif k in ('left', 'right'): m['c'] = (c + (-1 if k == 'left' else 1)) % (10 if r < 4 else 5)
+            elif k == 'esc': s.modal = None
+            else:
+                key = {'edit': 'del', 'view': 'shift'}.get(k) or (BOT[c][1] if r == 4 else KB[m['page']][r][c])
+                if key == 'shift': m['page'] = 'ABC' if m['page'] == 'abc' else 'abc'
+                elif key == 'sym': m['page'] = 'abc' if m['page'] == 'sym' else 'sym'
+                elif key == 'del': b and b.pop()
+                elif key == 'ok': s.modal = None; m['cb'](''.join(b))
+                else:
+                    b.append(key)
+                    if m['page'] == 'ABC': m['page'] = 'abc'
     def press(s, k):
         if s.modal: return s.modal_key(k)
         c = s.cur; n = len(c.rows())
@@ -216,12 +228,23 @@ class UI:
         d.line((0, H - bot, W, H - bot), fill=DIM)
         for j, t in enumerate(c.k): d.text((j * W // 4 + 3, H - bot + 2), t[:int(W // 4 // CW)], font=F, fill=FG)
         if s.modal:
-            m = s.modal; d.rectangle((6, top + LH, W - 6, top + LH * 5), fill=BG, outline=FG)
-            d.text((10, top + LH + 2), m['l'][:s.cols - 3], font=F, fill=FG)
-            if m.get('yn'): d.text((10, top + LH * 3), 'RUN=yes  ESC=no', font=F, fill=FG)
+            m = s.modal
+            if m.get('yn'):
+                d.rectangle((6, top + LH, W - 6, top + LH * 5), fill=BG, outline=FG)
+                d.text((10, top + LH + 2), m['l'][:s.cols - 3], font=F, fill=FG); d.text((10, top + LH * 3), 'RUN=yes  ESC=no', font=F, fill=FG)
             else:
-                d.text((10, top + LH * 2 + 2), '>' + ''.join(m['b'])[-(s.cols - 5):] + '_', font=F, fill=FG)
-                d.text((10, top + LH * 4 - 2), 'U/D char R next L del', font=F, fill=DIM)
+                d.rectangle((0, 0, W, H), fill=BG)
+                d.text((3, 1), m['l'][:s.cols - 1], font=F, fill=FG)
+                d.text((3, LH + 1), '>' + ''.join(m['b'])[-(s.cols - 3):] + '_', font=F, fill=FG)
+                kw = W // 10; t2 = 2 * LH + 6; kh = min(28, (H - t2 - LH - 6) // 5)
+                for r in range(5):
+                    w = kw if r < 4 else kw * 2
+                    for ci in range(10 if r < 4 else 5):
+                        lab = KB[m['page']][r][ci] if r < 4 else BOT[ci][0]; sel = (r == m['r'] and ci == m['c'])
+                        x, y = ci * w, t2 + r * kh
+                        d.rectangle((x, y, x + w - 2, y + kh - 2), outline=DIM, fill=FG if sel else BG)
+                        d.text((x + (w - 2 - F.getlength(lab)) / 2, y + (kh - 2 - FS) / 2 - 1), lab, font=F, fill=BG if sel else FG)
+                for j, t in enumerate(('Cancel', 'Del', 'Shift', 'Type')): d.text((j * W // 4 + 3, H - LH - 2), t[:int(W // 4 // CW)], font=F, fill=FG)
         return im
     def loop(s):
         last = 0
