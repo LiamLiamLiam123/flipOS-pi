@@ -130,6 +130,18 @@ hdmi_lock = threading.Lock()
 def hdmi_apply():
     with hdmi_lock: _hdmi_apply()
 
+def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
+    for conn, dev in (('HDMI-A-1', '/dev/cec0'), ('HDMI-A-2', '/dev/cec1')):
+        if os.path.exists(dev) and any(rd(p) == 'connected' for p in glob.glob(f'/sys/class/drm/card*-{conn}/status')): return dev
+    return None
+
+def cec(cmd):
+    d = cec_dev()
+    return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+
+def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
+    cec('on 0'); cec('as')
+
 HDMI_SETTLE = 3
 def _hdmi_apply():
     mode = rd(HDMI_MODE, 'desktop')
@@ -141,7 +153,9 @@ def _hdmi_apply():
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
         time.sleep(.5)
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
-    if want: sh(['systemctl', 'reset-failed', want]); sh(['systemctl', 'start', want], 40)   # 3. start the one you picked
+    if want:                                                                         # 3. start the one you picked
+        sh(['systemctl', 'reset-failed', want]); sh(['systemctl', 'start', want], 40)
+        threading.Timer(6, tv_wake).start()    # wake the TV and select this input after every switch
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
     last = None
@@ -181,7 +195,7 @@ def media(d):
     if a == 'plex': return sh(['systemctl', 'start', 'plexmediaserver']) or 'Plex server up: port 32400 /web'
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
     cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
-    return (sh(['cec-client', '-s', '-d', '1'], 15, cmd) or 'sent') if cmd else 'bad request'
+    return (cec(cmd) or 'sent') if cmd else 'bad request'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
 def fox(q):

@@ -84,9 +84,11 @@ U
 
 cat > /usr/local/bin/flipos-kodi-stop <<'U'
 #!/bin/sh
-# Quit Kodi cleanly BEFORE the compositor goes away (otherwise Kodi crashes on shutdown)
-pkill -TERM -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' 2>/dev/null
-for i in $(seq 1 30); do pgrep -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' >/dev/null || exit 0; sleep 0.5; done
+# Stop Kodi with no crash and no CEC standby: a graceful quit makes Kodi tell the TV to power off,
+# and a plain SIGTERM races with the compositor and crashes it - so end Kodi directly, then let cage exit.
+pkill -KILL -x 'kodi-standalone|kodi' 2>/dev/null                    # wrapper first, so it cannot relaunch Kodi
+pkill -KILL -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' 2>/dev/null
+for i in $(seq 1 20); do pgrep -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' >/dev/null || exit 0; sleep 0.25; done
 exit 0
 U
 chmod +x /usr/local/bin/flipos-kodi-stop
