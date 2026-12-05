@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
-import glob, json, os, re, socket, struct, subprocess, threading, time
+import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -32,7 +32,8 @@ def status():
     used = 100 - 100 * int(mem.get('MemAvailable', 1)) / max(1, int(mem.get('MemTotal', 1)))
     return dict(host=os.uname().nodename, ip=sh(['hostname', '-I']).split(' ')[0],
                 temp=int(rd('/sys/class/thermal/thermal_zone0/temp', '0')) / 1000,
-                load=os.getloadavg()[0], mem=round(used), watts=watts())
+                load=os.getloadavg()[0], mem=round(used), watts=watts(),
+                disk=round(100 * shutil.disk_usage('/').used / shutil.disk_usage('/').total), up=int(float(rd('/proc/uptime', '0').split()[0])))
 
 # ---- 1. WiFi router: wlan0 = uplink (STA), downstream = eth0 or a virtual AP on the same radio
 def nm_names(*a): return sh(['nmcli', '-t', '-f', 'NAME', 'con', 'show', *a]).splitlines()
@@ -271,10 +272,19 @@ def sensor(d):
     return '\n'.join([f"Sensor {'ON' if st['running'] else 'OFF'} on {st['iface'] or '-'}, hosts seen: {st['hosts']}"] +
                       [f"{x['t']} [{x['l']}] {x['m']}" for x in st['alerts']] or ['No alerts yet'])
 
+# ---- Web page = the same UI as the device: flipdisplay renders frames, flipd relays frames and key presses
+UI_URL = 'http://127.0.0.1:%s' % os.environ.get('FLIPOS_UI_PORT', 8081)
+
+def ui_key(d):
+    try:
+        urllib.request.urlopen(urllib.request.Request(UI_URL + '/' + ('click' if 'x' in d else 'key'), data=json.dumps(d).encode()), timeout=5).read()
+        return 'ok'
+    except Exception as e: return f'UI service not running: {e}'
+
 def power(d):
     return sh(['systemctl', 'reboot' if d.get('action') == 'reboot' else 'poweroff']) or 'ok'
 
-POST = {'sensor': sensor, 'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
+POST = {'key': ui_key, 'sensor': sensor, 'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -294,6 +304,13 @@ class H(BaseHTTPRequestHandler):
             if u.path == '/api/status': return self.js(status())
             if u.path == '/api/fox': return self.js(fox(q))
             if u.path == '/api/sensor': return self.js(sensor_status())
+            if u.path == '/api/frame':
+                try:
+                    r = urllib.request.urlopen(UI_URL + '/frame.png?s=' + (q.get('s') or ['3'])[0], timeout=5); b = r.read()
+                except Exception: return self.send_error(503)
+                self.send_response(200); self.send_header('Content-Type', 'image/png'); self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Logical', r.headers.get('X-Logical', '240x160')); self.send_header('Content-Length', str(len(b)))
+                self.end_headers(); return self.wfile.write(b)
             return self.send_error(404)
         p = os.path.normpath(os.path.join(UI, u.path.lstrip('/') or 'index.html'))
         if not p.startswith(UI) or not os.path.isfile(p): return self.send_error(404)
