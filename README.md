@@ -13,7 +13,7 @@ control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your netw
 2. Wire the screen to SPI0 + the pins in `display.json` (defaults: DC 25, RST 27, BL 18; buttons to GND on GPIO 5/6/16/24 = up/down/left/right, 26 run, 20 esc, 21 edit, 19 view).
 3. Text prompts on the device show an on-screen keyboard: D-pad moves, Run types the key, Edit = delete, View = shift (Aa / #+= for symbols), pick OK to confirm, Esc cancels.
 - Test the screen UI with no hardware: `FLIPDISPLAY_SIM=1 python3 flipdisplay.py` (writes `/tmp/flipdisplay.png`; keys w a s d r e v q).
-- Supported panels: ST7789 and ILI9341 over SPI. Not supported: Waveshare 3.5" ILI9486 "RPi LCD" style panels.
+- Supported panels: **3.5" 480x320 RPi LCD (ILI9486 + XPT2046 touch)** - the default preset - plus ST7789 and ILI9341 (see `display.st7789.example.json`). With touch there are no buttons: tap rows, tap the 4 soft keys at the bottom, tap the on-screen keyboard; first boot asks you to tap 3 + targets to calibrate (System > Calibrate touch to redo).
 
 ## Apps
 | App | How it works |
@@ -21,7 +21,8 @@ control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your netw
 | WiFi Router | wlan0 = uplink (STA); shares to eth0 via NetworkManager, or a virtual AP `ap0` on the same radio/channel |
 | SDR Radio | `rtl_fm` → audio on the Pi (HDMI / USB sound card); the web UI streams it to the browser instead (RTL-SDR dongle on USB) |
 | Network Multitool | ping, traceroute, DNS, whois, public IP, interfaces, routes, ARP, iperf3 |
-| Network Scanner | nmap host discovery + port/service scan (passive sensor not implemented) |
+| Network Scanner | nmap host discovery + port/service scan |
+| Attack Sensor | passive (never transmits): ARP spoofing, port scans, SYN floods, rogue DHCP servers, new hosts. Sees broadcast traffic and traffic to/through the Pi (best in router mode) |
 | HDMI / Media | what appears when a monitor is plugged in (desktop or Kodi); Plex server; HDMI-CEC TV on/standby/active-source |
 | Fox Hunt | RSSI of an AP via `iw scan`, Geiger-style beeps that speed up as you get closer |
 | Power Meter | estimated watts from the Pi 5 PMIC (`vcgencmd pmic_read_adc`), temp, load |

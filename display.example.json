@@ -1,8 +1,9 @@
 {
-  "driver": "st7789",
-  "width": 240, "height": 240, "rotation": 0,
-  "xoff": 0, "yoff": 0, "bgr": false,
-  "spi_bus": 0, "spi_dev": 0, "speed": 32000000,
-  "dc": 25, "rst": 27, "bl": 18,
-  "buttons": {"up": 5, "down": 6, "left": 16, "right": 24, "run": 26, "esc": 20, "edit": 21, "view": 19}
+  "driver": "ili9486",
+  "width": 480, "height": 320, "rotation": 90,
+  "spi_bus": 0, "spi_dev": 0, "speed": 16000000,
+  "dc": 24, "rst": 25, "bl": null,
+  "bgr": false,
+  "buttons": {},
+  "touch": {"bus": 0, "dev": 1, "irq": 17}
 }

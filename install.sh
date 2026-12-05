@@ -39,7 +39,11 @@ id flip &>/dev/null || useradd -m -G video,render,input,audio,plugdev flip
 install -d /opt/flipos /etc/flipos
 cp -r "$SRC/flipd.py" "$SRC/flipdisplay.py" "$SRC/ui" /opt/flipos/
 install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
-[ -f /etc/flipos/display.json ] || cp "$SRC/display.example.json" /etc/flipos/display.json
+if [ ! -f /etc/flipos/display.json ] || { grep -q '"driver": "st7789"' /etc/flipos/display.json && grep -q '"rst": 27' /etc/flipos/display.json && grep -q '"bl": 18' /etc/flipos/display.json; }; then
+  [ -f /etc/flipos/display.json ] && cp /etc/flipos/display.json /etc/flipos/display.json.bak   # was the untouched old default
+  cp "$SRC/display.example.json" /etc/flipos/display.json                                      # 3.5" 480x320 RPi LCD + XPT2046 touch
+fi
+cp "$SRC/display.st7789.example.json" /etc/flipos/
 [ -f /etc/flipos/hdmi.mode ] || echo desktop > /etc/flipos/hdmi.mode      # desktop | kodi | off
 [ -f /etc/flipos/token ] || { head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/flipos/token; chmod 600 /etc/flipos/token; }
 echo flipos > /etc/hostname
@@ -78,6 +82,15 @@ RestartSec=3
 WantedBy=multi-user.target
 U
 
+cat > /usr/local/bin/flipos-kodi-stop <<'U'
+#!/bin/sh
+# Quit Kodi cleanly BEFORE the compositor goes away (otherwise Kodi crashes on shutdown)
+pkill -TERM -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' 2>/dev/null
+for i in $(seq 1 30); do pgrep -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' >/dev/null || exit 0; sleep 0.5; done
+exit 0
+U
+chmod +x /usr/local/bin/flipos-kodi-stop
+
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
 [Unit]
 Description=FlipOS media box (Kodi on HDMI)
@@ -88,6 +101,10 @@ PAMName=login
 TTYPath=/dev/tty7
 StandardInput=tty
 ExecStart=/usr/bin/cage -s -- /usr/bin/kodi-standalone
+ExecStop=/usr/local/bin/flipos-kodi-stop
+KillMode=mixed
+TimeoutStopSec=25
+SuccessExitStatus=143 SIGTERM
 Restart=on-failure
 U
 

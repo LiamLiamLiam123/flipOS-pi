@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
-import glob, json, os, re, subprocess, threading, time
+import glob, json, os, re, socket, struct, subprocess, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -130,11 +130,18 @@ hdmi_lock = threading.Lock()
 def hdmi_apply():
     with hdmi_lock: _hdmi_apply()
 
+HDMI_SETTLE = 3
 def _hdmi_apply():
     mode = rd(HDMI_MODE, 'desktop')
-    if not hdmi_connected() or mode == 'off': sh(['systemctl', 'stop', 'flipos-kodi', 'lightdm'])
-    elif mode == 'kodi': sh(['systemctl', 'stop', 'lightdm']); sh(['systemctl', 'start', 'flipos-kodi'])
-    else: sh(['systemctl', 'stop', 'flipos-kodi']); sh(['systemctl', 'start', 'lightdm'])
+    want = None if (not hdmi_connected() or mode == 'off') else ('flipos-kodi' if mode == 'kodi' else 'lightdm')
+    act = lambda u: sh(['systemctl', 'is-active', u])
+    if want and act(want) == 'active' and all(act(u) == 'inactive' for u in ('flipos-kodi', 'lightdm') if u != want): return
+    for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
+    for _ in range(30):                                                              # 2. wait until both are really down
+        if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
+        time.sleep(.5)
+    time.sleep(HDMI_SETTLE)                                                          # let the display settle
+    if want: sh(['systemctl', 'reset-failed', want]); sh(['systemctl', 'start', want], 40)   # 3. start the one you picked
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
     last = None
@@ -187,10 +194,73 @@ def fox(q):
         if m and s: aps.append({'bssid': m[1], 'ssid': n[1] if n else '', 'rssi': round(float(s[1]))})
     return {'iface': i, 'aps': aps}
 
+# ---- Passive attack sensor: listens (never transmits) for ARP spoofing, port scans, SYN floods, rogue DHCP, new hosts
+sens = dict(run=False, iface='', alerts=[], arp={}, scans={}, dhcp=set(), me_ips=[], last={})
+
+def alert(level, msg, key=None, gap=60):
+    now = time.time()
+    if key is not None:
+        if now - sens['last'].get(key, 0) < gap: return
+        sens['last'][key] = now
+    sens['alerts'].append({'t': time.strftime('%H:%M:%S'), 'l': level, 'm': msg}); del sens['alerts'][:-200]
+
+def fmac(b): return ':'.join(f'{x:02x}' for x in b)
+
+def parse_frame(f, me):
+    if len(f) < 34: return
+    now = time.time(); et = f[12:14]
+    if et == b'\x08\x06' and len(f) >= 42:                                  # ARP
+        smac, sip = fmac(f[22:28]), socket.inet_ntoa(f[28:32])
+        if sip == '0.0.0.0' or smac == me: return
+        old = sens['arp'].get(sip); sens['arp'][sip] = smac
+        if old is None: alert('i', f'New host {sip} ({smac})', key=('new', sip), gap=600)
+        elif old != smac: alert('!', f'ARP spoofing? {sip} changed {old} -> {smac}', key=('arp', sip), gap=30)
+    elif et == b'\x08\x00':                                                 # IPv4
+        t = 14 + (f[14] & 15) * 4; proto = f[23]; src = socket.inet_ntoa(f[26:30]); dst = socket.inet_ntoa(f[30:34])
+        if src in sens['me_ips']: return
+        if proto == 6 and len(f) >= t + 14 and (f[t + 13] & 0x12) == 0x02:    # TCP SYN
+            sc = [x for x in sens['scans'].get(src, []) if now - x[0] < 10] + [(now, dst, int.from_bytes(f[t + 2:t + 4], 'big'))]
+            sens['scans'][src] = sc
+            if len({(x[1], x[2]) for x in sc}) >= 25: alert('!', f'Port scan from {src} ({len(sc)} SYNs in 10s)', key=('scan', src))
+            if len(sc) >= 400: alert('!', f'SYN flood from {src}', key=('flood', src))
+        elif proto == 17 and len(f) >= t + 4 and f[t:t + 4] == b'\x00\x43\x00\x44':   # DHCP server -> client
+            sens['dhcp'].add(src)
+            if len(sens['dhcp']) > 1: alert('!', 'Several DHCP servers (rogue?): ' + ', '.join(sorted(sens['dhcp'])), key='dhcp')
+
+def sniff(iface):
+    try:
+        sk = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)); sk.bind((iface, 0))
+        sk.setsockopt(263, 1, struct.pack('iHH8s', socket.if_nametoindex(iface), 1, 0, b''))   # promiscuous
+    except OSError as e:
+        alert('!', f'Sensor could not start: {e}'); sens['run'] = False; return
+    sk.settimeout(1); me = rd(f'/sys/class/net/{iface}/address')
+    while sens['run']:
+        try: f = sk.recv(2048)
+        except socket.timeout: continue
+        except OSError: break
+        try: parse_frame(f, me)
+        except Exception: pass
+    sk.close()
+
+def sensor_status():
+    return {'running': sens['run'], 'iface': sens['iface'], 'hosts': len(sens['arp']), 'alerts': sens['alerts'][-40:][::-1]}
+
+def sensor(d):
+    a = d.get('action', 'status')
+    if a == 'start' and not sens['run']:
+        i = d.get('iface') or (re.search(r'dev (\S+)', sh(['ip', 'route', 'show', 'default'])) or [0, ''])[1]
+        if not ARG.match(i or ''): return 'No network interface found (connect to a network first)'
+        sens.update(run=True, iface=i, arp={}, scans={}, dhcp=set(), last={}, me_ips=sh(['hostname', '-I']).split())
+        threading.Thread(target=sniff, args=(i,), daemon=True).start(); alert('i', f'Sensor started on {i}')
+    elif a == 'stop': sens['run'] = False
+    st = sensor_status()
+    return '\n'.join([f"Sensor {'ON' if st['running'] else 'OFF'} on {st['iface'] or '-'}, hosts seen: {st['hosts']}"] +
+                      [f"{x['t']} [{x['l']}] {x['m']}" for x in st['alerts']] or ['No alerts yet'])
+
 def power(d):
     return sh(['systemctl', 'reboot' if d.get('action') == 'reboot' else 'poweroff']) or 'ok'
 
-POST = {'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
+POST = {'sensor': sensor, 'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -209,6 +279,7 @@ class H(BaseHTTPRequestHandler):
             if u.path == '/sdr/stream.mp3': return stream_sdr(self, q)
             if u.path == '/api/status': return self.js(status())
             if u.path == '/api/fox': return self.js(fox(q))
+            if u.path == '/api/sensor': return self.js(sensor_status())
             return self.send_error(404)
         p = os.path.normpath(os.path.join(UI, u.path.lstrip('/') or 'index.html'))
         if not p.startswith(UI) or not os.path.isfile(p): return self.send_error(404)

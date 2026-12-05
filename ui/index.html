@@ -99,9 +99,9 @@ const TL=[['Ping','ping',1],['Traceroute','trace',1],['DNS lookup','dns',1],['Wh
 const nettools=()=>({title:'Network Multitool',k:['Back','','','Run'],rows:()=>TL.map(t=>row(t[0],t[2]?'>':'')),
  async run(i){const t=TL[i];let a='';if(t[2]){a=await ask(t[0]+' target',cfg['t_'+t[1]]||'');if(!a)return draw();cfg['t_'+t[1]]=a;save()}out(t[0],api('tool',{name:t[1],arg:a}))}});
 const scanner=()=>({title:'Network Scanner',k:['Back','','','Run'],
- rows:()=>[row('Discover hosts (my subnet)'),row('Discover hosts (range)','>'),row('Port + service scan','>'),row('Passive attack sensor','n/a')],
+ rows:()=>[row('Discover hosts (my subnet)'),row('Discover hosts (range)','>'),row('Port + service scan','>'),row('Passive attack sensor','>'),row('Stop attack sensor')],
  async run(i){if(i==0)out('Hosts',api('scan',{kind:'hosts'}));
-  else if(i==3)out('Sensor',Promise.resolve({out:'Not implemented in v0.1.\nIdea: install suricata/arpwatch.'}));
+  else if(i==3||i==4)out('Sensor',api('sensor',{action:i==3?'start':'stop'}));
   else{const a=await ask(i==1?'CIDR e.g. 192.168.1.0/24':'Host to scan','');if(!a)return draw();out(i==1?'Hosts':'Ports',api('scan',{kind:i==1?'hosts':'ports',target:a}))}}});
 const desktop=()=>({title:'Desktop Mode',k:['Back','','','Run'],
  rows:()=>[row('Start desktop on HDMI'),row('Back to FlipOS UI'),row('Plug keyboard/mouse in USB-A'),row('Pi5 USB-C = power only')],
