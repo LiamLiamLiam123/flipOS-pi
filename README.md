@@ -6,7 +6,8 @@ control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your netw
 ## How it works
 - **Main UI = the SPI screen on the GPIO header** (`flipdisplay.py`: ST7789 or ILI9341, GPIO buttons as D-pad + soft keys).
 - **Plug in HDMI → Kodi or the desktop appears** (pick which in *HDMI / Media* on the device; default desktop). Unplug → it stops.
-- Optional web UI for remote control at `http://flipos.local:8080/?token=...` (typing passwords is much easier there).
+- **Web page = the same screen as the device** (`http://flipos.local:8080/?token=...`): it shows the live Flipper One-style screen with ESC / VIEW / POWER / EDIT / RUN keys, D-pad, back and apps buttons. Click the screen or press keys; in text prompts you can type on your keyboard.
+- Look: orange backlight with black pixel text, status bar, 5 soft keys (Esc, View, Power, Edit, Run) and a power menu like Flipper One. Optional pixel font: set `font_file` / `font_size` in `/etc/flipos/display.json` (Flipper One uses Born2bSportyV2).
 
 ## Install (on Raspberry Pi OS 64-bit)
 1. `sudo ./install.sh` (Plex is included; `PLEX=0` skips it), edit `/etc/flipos/display.json` (screen driver/size, pins) and `sudo reboot`.

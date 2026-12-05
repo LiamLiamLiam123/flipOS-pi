@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
-import json, os, queue, re, sys, threading, time, urllib.request
+import io, json, os, queue, re, sys, threading, time, urllib.request
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 C = dict(driver='ili9486', width=480, height=320, rotation=90, spi_bus=0, spi_dev=0, speed=16000000, dc=24, rst=25, bl=None,
-         xoff=0, yoff=0, invert=None, bgr=False, buttons={}, touch=dict(bus=0, dev=1, irq=17))
+         xoff=0, yoff=0, invert=None, bgr=False, buttons={}, touch=dict(bus=0, dev=1, irq=17), ui_port=8081, font_file=None, font_size=None)
 try: C.update(json.load(open('/etc/flipos/display.json')))
 except (OSError, ValueError): pass
 SIM = bool(os.environ.get('FLIPDISPLAY_SIM'))
 TOUCH = bool(C.get('touch'))
-BG, FG, DIM = (0, 0, 0), (255, 130, 0), (92, 46, 0)
+# Flipper One look: orange backlight, black pixels, mid shade for secondary text
+O, K, M = (255, 130, 0), (0, 0, 0), (140, 70, 0)
 KB = {'abc': ['1234567890', 'qwertyuiop', 'asdfghjkl-', 'zxcvbnm._@'],
       'ABC': ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL-', 'ZXCVBNM._@'],
       'sym': ['!@#$%^&*()', '[]{}<>/\\|~', '+=_-:;"\'?,', '`.,;:\'"?!%']}
@@ -20,6 +23,9 @@ G1 = [0x0F, 0x1F, 0x1C, 0x0C, 0x0F, 0x08, 0x48, 0x98, 0x37, 0x0A, 0x13, 0x04, 0x
 G2 = [0x0F, 0x32, 0x2E, 0x0B, 0x0D, 0x05, 0x47, 0x75, 0x37, 0x06, 0x10, 0x03, 0x24, 0x20, 0x00]
 INIT_9486 = [(0xB0, [0]), (0x11, []), ('d', .25), (0x3A, [0x55]), (0xC2, [0x44]), (0xC5, [0, 0, 0, 0]), (0xE0, G1), (0xE1, G2), (0xE2, G2),
              ('mad',), (0x11, []), ('d', .12), (0x29, []), ('d', .05)]
+W, H = C['width'], C['height']
+S = 2 if W >= 400 else 1                 # pixel-perfect: the UI is drawn small and scaled up by whole pixels
+LW, LH = W // S, H // S                  # logical screen (240x160 on the 3.5" panel)
 
 class LCD:
     def __init__(s):
@@ -64,6 +70,9 @@ class LCD:
         s.cmd(0x2A, bytes([X0 >> 8, X0 & 255, X1 >> 8, X1 & 255])); s.cmd(0x2B, bytes([Y0 >> 8, Y0 & 255, Y1 >> 8, Y1 & 255]))
         s.cmd(0x2C, sub.astype('>u2').tobytes(), raw=True)
 
+class NullLCD:
+    def show(s, img): pass
+
 class Touch(threading.Thread):  # XPT2046 on SPI CE1, pen IRQ on a GPIO; puts ('tap', (rawx, rawy)) on the queue
     def __init__(s, q):
         super().__init__(daemon=True)
@@ -91,19 +100,37 @@ def api(p, b=None):
         return json.load(urllib.request.urlopen(r, timeout=300))
     except Exception as e: return {'out': f'flipd error: {e}', 'aps': []}
 
-FS = 20 if C['width'] >= 400 else 14 if C['width'] >= 240 else 11
-try: F = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', FS)
+FS = C.get('font_size') or (10 if S == 2 else 12)
+try: F = ImageFont.truetype(C.get('font_file') or '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', FS)
 except OSError: F = ImageFont.load_default()
-RH = FS + (12 if TOUCH else 3); TB = FS + 6; BB = RH; SB = 40 if TOUCH else 0; CW = F.getlength('M')
+RH = FS + (6 if TOUCH else 3); TB = FS + 4; BB = FS + 6; SB = 12 if TOUCH else 0; CW = F.getlength('M')
+SLOTS = ['esc', 'view', 'power', 'edit', 'run']      # Flipper One soft keys, left to right
+LBL = {'esc': 0, 'view': 2, 'edit': 1, 'run': 3}     # index of each key's label in Scr.k = (esc, edit, view, run)
+
+def icon(d, n, x, y, c):  # 11x11 pixel icons
+    if n == 'dash': d.arc((x, y + 1, x + 10, y + 11), 180, 360, fill=c); d.line((x + 5, y + 7, x + 8, y + 3), fill=c); d.line((x, y + 9, x + 10, y + 9), fill=c)
+    elif n == 'router': d.rectangle((x, y + 6, x + 10, y + 10), outline=c); d.point((x + 2, y + 8), c); d.point((x + 4, y + 8), c); d.line((x + 2, y + 6, x + 2, y + 1), fill=c); d.line((x + 8, y + 6, x + 8, y + 1), fill=c)
+    elif n == 'sdr': d.line([(x, y + 5), (x + 2, y + 1), (x + 4, y + 9), (x + 6, y + 1), (x + 8, y + 9), (x + 10, y + 5)], fill=c)
+    elif n == 'tools': d.line((x + 1, y + 2, x + 4, y + 5), fill=c); d.line((x + 4, y + 5, x + 1, y + 8), fill=c); d.line((x + 6, y + 9, x + 10, y + 9), fill=c)
+    elif n == 'scan': d.ellipse((x, y, x + 7, y + 7), outline=c); d.line((x + 6, y + 6, x + 10, y + 10), fill=c)
+    elif n == 'hdmi': d.rectangle((x, y + 1, x + 10, y + 8), outline=c); d.line((x + 3, y + 10, x + 7, y + 10), fill=c)
+    elif n == 'fox': d.polygon([(x, y), (x + 3, y + 4), (x + 7, y + 4), (x + 10, y), (x + 10, y + 6), (x + 5, y + 10), (x, y + 6)], outline=c)
+    elif n == 'shield': d.polygon([(x, y + 1), (x + 5, y), (x + 10, y + 1), (x + 10, y + 6), (x + 5, y + 10), (x, y + 6)], outline=c)
+    elif n == 'power': d.arc((x + 1, y + 2, x + 9, y + 10), -60, 240, fill=c); d.line((x + 5, y, x + 5, y + 5), fill=c)
+    elif n == 'gear':
+        d.ellipse((x + 2, y + 2, x + 8, y + 8), outline=c)
+        for dx, dy in ((5, 0), (5, 10), (0, 5), (10, 5)): d.point((x + dx, y + dy), c)
 
 class Scr:
-    def __init__(s, title, rows, k=('Back', '', '', 'Run'), sel=True, lr_rows=(), **h):
-        s.title, s.rows, s.k, s.sel, s.lr_rows, s.h, s.i, s.o = title, rows, k, sel, lr_rows, h, 0, 0
+    def __init__(s, title, rows, k=('Back', '', '', 'Run'), sel=True, lr_rows=(), icons=None, **h):
+        s.title, s.rows, s.k, s.sel, s.lr_rows, s.icons, s.h, s.i, s.o = title, rows, k, sel, lr_rows, icons, h, 0, 0
 
 class UI:
     def __init__(s):
-        s.lcd = LCD(); s.q = queue.Queue(); s.st = dict(temp=0, watts=0, ip='-', host='flipos', load=0, mem=0); s.wh = []
-        s.cols = int((C['width'] - 6) // CW); s.V = 8; s.modal = None; s.play = False; s.timer = None; s.stack = []
+        try: s.lcd = LCD()
+        except Exception as e: print('LCD init failed, web UI only:', e); s.lcd = NullLCD()
+        s.q = queue.Queue(); s.st = dict(temp=0, watts=0, ip='-', host='flipos', load=0, mem=0, disk=0, up=0); s.wh = []
+        s.cols = int((LW - 6) // CW); s.V = 8; s.modal = None; s.play = False; s.timer = None; s.stack = []; s.frame = None; s.sleeping = False
         s.cal = None; s.cal_pts = None; s.cal_t0 = time.time()
         try: s.cal = json.load(open('/etc/flipos/touch.json'))
         except (OSError, ValueError): pass
@@ -111,10 +138,10 @@ class UI:
         s.cfg = dict(up_ssid='', up_pass='', ap_ssid='FlipOS', ap_pass='', down='eth0', freq=98.0, mode='wbfm', on=False)
         try: s.cfg.update(json.load(open('/etc/flipos/ui.json')))
         except (OSError, ValueError): pass
-        s.apps = [('WiFi Router', 'STA fwd', s.router), ('SDR Radio', 'listen', s.sdr), ('Network Multitool', '', s.tools),
-                  ('Network Scanner', 'nmap', s.scanner), ('HDMI / Media', 'Kodi/PC', s.media), ('Fox Hunt', 'WiFi', s.fox),
-                  ('Attack Sensor', 'passive', s.sensor), ('Power Meter', '', s.power), ('System', '', s.sys)]
-        s.go(Scr('FlipOS', lambda: [(a[0], a[1]) for a in s.apps], k=('', '', 'Info', 'Open'),
+        s.apps = [('Dashboard', '', s.dash, 'dash'), ('WiFi Router', 'STA fwd', s.router, 'router'), ('SDR Radio', 'listen', s.sdr, 'sdr'),
+                  ('Network Multitool', '', s.tools, 'tools'), ('Network Scanner', 'nmap', s.scanner, 'scan'), ('HDMI / Media', 'Kodi/PC', s.media, 'hdmi'),
+                  ('Fox Hunt', 'WiFi', s.fox, 'fox'), ('Attack Sensor', 'passive', s.sensor, 'shield'), ('Power Meter', '', s.power, 'power'), ('System', '', s.sys, 'gear')]
+        s.go(Scr('FlipOS', lambda: [(a[0], a[1]) for a in s.apps], k=('', '', 'Info', 'Open'), icons=[a[3] for a in s.apps],
                  run=lambda i: s.go(s.apps[i][2]()), view=lambda i: s.go(s.sys())))
     cur = property(lambda s: s.stack[-1])
     def save(s):
@@ -124,6 +151,8 @@ class UI:
     def go(s, sc): s.stack.append(sc); sc.h.get('enter', lambda: 0)()
     def back(s):
         if len(s.stack) > 1: s.stack.pop().h.get('leave', lambda: 0)()
+    def home(s):
+        while len(s.stack) > 1: s.back()
     def bg(s, fn, cb): threading.Thread(target=lambda: cb(fn()), daemon=True).start()
     def wrap(s, t): return [l for x in str(t).split('\n') for l in (re.findall('.{1,%d}' % s.cols, x) or [''])]
     def out(s, title, fn, post=None):
@@ -135,12 +164,12 @@ class UI:
     def ask(s, label, val, cb): s.modal = dict(l=label, b=list(str(val)), cb=cb, r=0, c=0, page='abc')
     def confirm(s, label, cb): s.modal = dict(l=label, yn=1, cb=cb)
     def kb_geom(s):
-        W, H = C['width'], C['height']; t2 = 2 * RH + 6
-        return W // 10, t2, min(48, (H - t2 - BB - 4) // 5)
+        t2 = 2 * RH + 2
+        return LW // 10, t2, min(30, (LH - t2 - BB - 2) // 5)
     def modal_key(s, k):
         m = s.modal; b = m.get('b')
         if m.get('yn'):
-            if k == 'run': s.modal = None; m['cb']()
+            if k in ('run', 'ok'): s.modal = None; m['cb']()
             elif k == 'esc': s.modal = None
             return
         r, c = m['r'], m['c']
@@ -150,7 +179,7 @@ class UI:
         elif k in ('left', 'right'): m['c'] = (c + (-1 if k == 'left' else 1)) % (10 if r < 4 else 5)
         elif k == 'esc': s.modal = None
         else:
-            key = {'edit': 'del', 'view': 'shift', 'ok': 'ok'}.get(k) or (BOT[c][1] if r == 4 else KB[m['page']][r][c])
+            key = {'edit': 'del', 'view': 'shift', 'ok': 'ok', 'power': 'sym'}.get(k) or (BOT[c][1] if r == 4 else KB[m['page']][r][c])
             if key == 'shift': m['page'] = 'ABC' if m['page'] == 'abc' else 'abc'
             elif key == 'sym': m['page'] = 'abc' if m['page'] == 'sym' else 'sym'
             elif key == 'del': b and b.pop()
@@ -159,7 +188,14 @@ class UI:
                 b.append(key)
                 if m['page'] == 'ABC': m['page'] = 'abc'
     def press(s, k):
+        if s.sleeping: s.sleeping = False; return
+        if k == 'home': s.modal = None; s.home(); return
+        if k == 'enter': k = 'ok' if (s.modal and 'b' in s.modal) else 'run'
+        if k == 'backspace': k = 'edit' if (s.modal and 'b' in s.modal) else 'esc'
         if s.modal: return s.modal_key(k)
+        if k == 'power':
+            if s.cur.title != 'Power': s.go(s.powermenu())
+            return
         c = s.cur; n = len(c.rows())
         if k in ('up', 'down'):
             d = -1 if k == 'up' else 1
@@ -168,11 +204,17 @@ class UI:
         elif k in ('left', 'right'): c.h.get('lr', lambda i, d: 0)(c.i, -1 if k == 'left' else 1)
         elif k == 'esc': s.back()
         elif k in c.h: c.h[k](c.i)
-    # ---- touch
+    def text(s, ch):  # typed on a real keyboard (web page)
+        if s.sleeping: s.sleeping = False; return
+        m = s.modal
+        if m and 'b' in m: m['b'].append(ch)
+        elif not m:
+            k = {'e': 'edit', 'v': 'view', 'r': 'run'}.get(ch.lower())
+            if k: s.press(k)
+    # ---- touch (physical panel -> logical coordinates)
     def map(s, raw):
         c = s.cal
         if not c: return raw
-        W, H = C['width'], C['height']
         x = 20 + (raw[c['a']] - c['a0']) / (c['a1'] - c['a0']) * (W - 40); y = 20 + (raw[c['b']] - c['b0']) / (c['b1'] - c['b0']) * (H - 40)
         return int(min(W - 1, max(0, x))), int(min(H - 1, max(0, y)))
     def finish_cal(s):
@@ -191,27 +233,32 @@ class UI:
             s.cal_pts.append(raw)
             if len(s.cal_pts) == 3: s.finish_cal()
             return
-        x, y = s.map(raw); W, H = C['width'], C['height']
+        x, y = s.map(raw); s.tap_xy(x // S, y // S)
+    def tap_xy(s, x, y):  # logical coordinates
+        if s.sleeping: s.sleeping = False; return
         if s.modal: return s.modal_tap(x, y)
         c = s.cur; n = len(c.rows())
-        if y >= H - BB:
-            j = min(3, x * 4 // W)
-            if c.k[j]: s.press(['esc', 'edit', 'view', 'run'][j])
-        elif y >= TB:
-            up = y < (TB + H - BB) // 2
-            if n > s.V and x >= W - SB: s.scroll(-1 if up else 1)
+        if y < TB:
+            if x > LW - 16: s.press('power')
+            elif x < LW // 2: s.home()
+        elif y >= LH - BB:
+            name = SLOTS[min(4, x * 5 // LW)]
+            if name == 'power' or c.k[LBL[name]]: s.press(name)
+        else:
+            up = y < (TB + LH - BB) // 2
+            if n > s.V and x >= LW - SB: s.scroll(-1 if up else 1)
             elif c.sel:
                 i = (y - TB) // RH + c.o
                 if i < n:
                     c.i = i
-                    if i in c.lr_rows and x < W // 3: c.h['lr'](i, -1)
-                    elif i in c.lr_rows and x > W * 2 // 3: c.h['lr'](i, 1)
+                    if i in c.lr_rows and x < LW // 3: c.h['lr'](i, -1)
+                    elif i in c.lr_rows and x > LW * 2 // 3: c.h['lr'](i, 1)
                     else: s.press('run')
             else: s.scroll(-1 if up else 1)
     def modal_tap(s, x, y):
-        m = s.modal; W, H = C['width'], C['height']
-        if m.get('yn'): return s.modal_key('run' if x < W // 2 else 'esc')
-        if y >= H - BB: return s.modal_key(['esc', 'edit', 'view', 'ok'][min(3, x * 4 // W)])
+        m = s.modal
+        if m.get('yn'): return s.modal_key('run' if x < LW // 2 else 'esc')
+        if y >= LH - BB: return s.modal_key(['esc', 'view', 'power', 'edit', 'ok'][min(4, x * 5 // LW)])
         kw, t2, kh = s.kb_geom()
         if y >= t2 and (y - t2) // kh < 5:
             r = (y - t2) // kh; ci = x // (kw if r < 4 else kw * 2)
@@ -322,67 +369,121 @@ class UI:
             elif i == 4 and TOUCH: cal()
         return Scr('System', lambda: [('Host', s.st['host']), ('IP', s.st['ip']), ('Reboot', ''), ('Shut down', '')] + ([('Calibrate touch', '>')] if TOUCH else []), run=run)
 
-    # ---- drawing
+    def dash(s):
+        st = lambda: s.st
+        def up():
+            u = int(st().get('up', 0)); return f"{u // 86400}d {u % 86400 // 3600}h" if u >= 86400 else f"{u // 3600}h {u % 3600 // 60}m"
+        return Scr('Dashboard', lambda: [('CPU load', f"{st()['load']:.2f}", st()['load'] * 25), ('SoC temp', f"{st()['temp']:.0f}C", st()['temp'] / .85),
+                   ('RAM', f"{st()['mem']}%", st()['mem']), ('Disk', f"{st().get('disk', 0)}%", st().get('disk', 0)),
+                   ('Power', f"{st()['watts']:.1f}W", st()['watts'] * 10), ('Uptime', up()), ('IP', st()['ip'])], k=('Back', '', '', ''), sel=False)
+    def powermenu(s):
+        def run(i):
+            s.back()
+            if i == 0: s.sleeping = True
+            elif i == 1: s.confirm('Reboot?', lambda: s.out('System', lambda: api('power', {'action': 'reboot'})))
+            elif i == 2: s.confirm('Shut down?', lambda: s.out('System', lambda: api('power', {'action': 'poweroff'})))
+        return Scr('Power', lambda: [('Sleep screen', ''), ('Reboot', ''), ('Shut down', ''), ('Close', '')], run=run)
+
+    # ---- drawing (everything is drawn on the small logical canvas, then scaled up by whole pixels)
     def render_cal(s, d, im):
-        W, H = C['width'], C['height']; i = len(s.cal_pts); x, y = [(20, 20), (W - 20, 20), (20, H - 20)][i]
-        for t, yy in (('Touch calibration', H // 2 - FS * 2), (f'Tap the + ({i + 1}/3)', H // 2)): d.text(((W - F.getlength(t)) / 2, yy), t, font=F, fill=FG)
-        d.line((x - 14, y, x + 14, y), fill=FG, width=3); d.line((x, y - 14, x, y + 14), fill=FG, width=3)
+        i = len(s.cal_pts); x, y = [(20, 20), (W - 20, 20), (20, H - 20)][i]; x, y = x // S, y // S
+        for t, yy in (('Touch calibration', LH // 2 - FS * 2), (f'Tap the + ({i + 1}/3)', LH // 2)): d.text(((LW - F.getlength(t)) / 2, yy), t, font=F, fill=K)
+        d.line((x - 6, y, x + 6, y), fill=K); d.line((x, y - 6, x, y + 6), fill=K)
         return im
-    def render(s):
-        W, H = C['width'], C['height']; im = Image.new('RGB', (W, H), BG); d = ImageDraw.Draw(im)
-        if s.cal_pts is not None: return s.render_cal(d, im)
-        c = s.cur; s.V = V = (H - TB - BB) // RH; rs = c.rows(); strip = n_over = len(rs) > V and TOUCH
-        RW = W - (SB if strip else 0)
-        d.text((3, 2), c.title[:s.cols // 2], font=F, fill=FG)
-        t = f"{s.st['watts']:.1f}W {s.st['temp']:.0f}C"; d.text((W - 3 - F.getlength(t), 2), t, font=F, fill=FG); d.line((0, TB - 1, W, TB - 1), fill=DIM)
-        if c.sel: c.o = max(min(c.o, c.i), c.i - V + 1)
-        for j, (l, v) in enumerate(rs[c.o:c.o + V]):
-            y = TB + j * RH; hl = c.sel and j + c.o == c.i; col = BG if hl else FG; ty = y + (RH - FS) // 2 - 2
-            if hl: d.rectangle((0, y, RW, y + RH - 1), fill=FG)
-            else: d.line((0, y + RH - 1, RW, y + RH - 1), fill=DIM) if TOUCH else None
-            d.text((3, ty), str(l)[:max(1, int((RW - 6) // CW) - len(str(v)) - 1)], font=F, fill=col)
-            if v: d.text((RW - 3 - F.getlength(str(v)), ty), str(v), font=F, fill=col)
-        if strip:
-            d.line((RW, TB, RW, H - BB), fill=DIM)
-            d.text((RW + (SB - CW) / 2, TB + 4), '▲', font=F, fill=FG); d.text((RW + (SB - CW) / 2, H - BB - FS - 8), '▼', font=F, fill=FG)
-        self_bar = lambda labels: [(d.rectangle((j * W // 4, H - BB, (j + 1) * W // 4 - 1, H - 1), outline=DIM), d.text((j * W // 4 + (W // 4 - F.getlength(t)) / 2, H - BB + (BB - FS) // 2 - 2), t, font=F, fill=FG)) for j, t in enumerate(labels)]
-        self_bar(c.k)
-        if s.modal:
-            m = s.modal
-            if m.get('yn'):
-                d.rectangle((0, 0, W, H), fill=BG); d.text((W // 2 - F.getlength(m['l']) / 2, H // 3), m['l'], font=F, fill=FG)
-                for j, t in enumerate(('Yes  (Run)', 'No  (Esc)')):
-                    d.rectangle((j * W // 2 + 8, H // 2, (j + 1) * W // 2 - 8, H // 2 + RH * 2), outline=FG, width=2)
-                    d.text((j * W // 2 + (W // 2 - F.getlength(t)) / 2, H // 2 + RH - FS // 2), t, font=F, fill=FG)
+    def bar(s, d, labels):  # the five soft keys: Esc, View, Power, Edit, Run
+        y0 = LH - BB; sw = LW // 5; d.line((0, y0, LW, y0), fill=K)
+        for j, name in enumerate(SLOTS):
+            x = j * sw
+            if j: d.line((x, y0 + 2, x, LH - 3), fill=M)
+            if name == 'power' and 'power' not in labels: icon(d, 'power', x + (sw - 11) // 2, y0 + (BB - 11) // 2 + 1, K)
             else:
-                d.rectangle((0, 0, W, H), fill=BG)
-                d.text((3, 2), m['l'][:s.cols - 1], font=F, fill=FG)
-                d.text((3, RH + 2), '>' + ''.join(m['b'])[-(s.cols - 3):] + '_', font=F, fill=FG)
+                t = labels.get(name, '')[:max(1, int(sw // CW))]; d.text((x + (sw - F.getlength(t)) / 2, y0 + (BB - FS - 2) // 2 + 1), t, font=F, fill=K)
+    def render(s):
+        im = Image.new('RGB', (LW, LH), O); d = ImageDraw.Draw(im); d.fontmode = '1'
+        if s.sleeping: return Image.new('RGB', (LW, LH), K)
+        if s.cal_pts is not None: return s.render_cal(d, im)
+        c = s.cur; s.V = V = (LH - TB - BB) // RH; rs = c.rows(); RW = LW - (SB if (len(rs) > V and TOUCH) else 0)
+        d.text((3, 1), c.title[:s.cols - 14], font=F, fill=K)                                     # status bar
+        t = f"{s.st['watts']:.1f}W {s.st['temp']:.0f}C"; tx = LW - 16 - F.getlength(t)
+        d.text((tx, 1), t, font=F, fill=K); icon(d, 'power', LW - 13, 1, K)
+        for j in range(3): d.rectangle((tx - 14 + j * 4, TB - 4 - (j + 1) * 3, tx - 12 + j * 4, TB - 4), fill=K if s.st.get('ip', '-') not in ('', '-') else M)
+        d.line((0, TB - 1, LW, TB - 1), fill=K)
+        if c.sel: c.o = max(min(c.o, c.i), c.i - V + 1)
+        for j, row in enumerate(rs[c.o:c.o + V]):
+            l, v = row[0], row[1]; pct = row[2] if len(row) > 2 else None
+            y = TB + j * RH; hl = c.sel and j + c.o == c.i; fg = O if hl else K; dim = O if hl else M; ty = y + (RH - FS - 2) // 2 + 1; x0 = 3
+            if hl: d.rectangle((0, y, RW - 1, y + RH - 2), fill=K)
+            if c.icons and j + c.o < len(c.icons): icon(d, c.icons[j + c.o], 3, y + (RH - 12) // 2, fg); x0 = 19
+            vx = RW - 3
+            if pct is not None:
+                bx = RW - 64; d.rectangle((bx, y + 3, bx + 58, y + RH - 5), outline=fg); d.rectangle((bx + 1, y + 4, bx + 1 + int(56 * max(0, min(100, pct)) / 100), y + RH - 6), fill=fg); vx = bx - 4
+            if v: d.text((vx - F.getlength(str(v)), ty), str(v), font=F, fill=dim)
+            d.text((x0, ty), str(l)[:max(1, int((vx - x0 - (F.getlength(str(v)) if v else 0)) // CW))], font=F, fill=fg)
+        if len(rs) > V:                                                                           # scroll bar
+            h = LH - TB - BB; th = max(6, h * V // len(rs)); ty0 = TB + (h - th) * c.o // max(1, len(rs) - V)
+            d.line((LW - 2, TB, LW - 2, LH - BB), fill=M); d.rectangle((LW - 3, ty0, LW - 1, ty0 + th), fill=K)
+        s.bar(d, {'esc': c.k[0], 'edit': c.k[1], 'view': c.k[2], 'run': c.k[3]})
+        if s.modal:
+            m = s.modal; d.rectangle((0, 0, LW, LH), fill=O)
+            if m.get('yn'):
+                d.text(((LW - F.getlength(m['l'])) / 2, LH // 3), m['l'], font=F, fill=K)
+                for j, tt in enumerate(('Yes (Run)', 'No (Esc)')):
+                    x = j * LW // 2 + 8; d.rectangle((x, LH // 2, x + LW // 2 - 16, LH // 2 + RH + 4), outline=K, fill=K if j == 0 else O)
+                    d.text((x + (LW // 2 - 16 - F.getlength(tt)) / 2, LH // 2 + 4), tt, font=F, fill=O if j == 0 else K)
+            else:
+                d.text((3, 1), m['l'][:s.cols - 1], font=F, fill=K); d.line((0, RH - 1, LW, RH - 1), fill=K)
+                d.text((3, RH + 1), '>' + ''.join(m['b'])[-(s.cols - 3):] + '_', font=F, fill=K)
                 kw, t2, kh = s.kb_geom()
                 for r in range(5):
                     w = kw if r < 4 else kw * 2
                     for ci in range(10 if r < 4 else 5):
                         lab = KB[m['page']][r][ci] if r < 4 else BOT[ci][0]; sel = (r == m['r'] and ci == m['c']); x, y = ci * w, t2 + r * kh
-                        d.rectangle((x, y, x + w - 2, y + kh - 2), outline=DIM, fill=FG if sel else BG)
-                        d.text((x + (w - 2 - F.getlength(lab)) / 2, y + (kh - 2 - FS) / 2 - 2), lab, font=F, fill=BG if sel else FG)
-                d.rectangle((0, H - BB, W, H), fill=BG); self_bar(('Cancel', 'Del', 'Shift', 'OK' if TOUCH else 'Type'))
+                        d.rectangle((x + 1, y + 1, x + w - 2, y + kh - 2), outline=K if sel else M, fill=K if sel else O)
+                        d.text((x + (w - F.getlength(lab)) / 2, y + (kh - FS - 2) // 2 + 1), lab, font=F, fill=O if sel else K)
+                s.bar(d, {'esc': 'Cancel', 'view': 'Shift', 'power': '#+=', 'edit': 'Del', 'run': 'OK' if TOUCH else 'Type'})
         return im
     def loop(s):
         last = 0
         while True:
             try: k = s.q.get(timeout=.2)
             except queue.Empty: k = None
-            if isinstance(k, tuple): s.tap(k[1])
+            if isinstance(k, tuple):
+                if k[0] == 'tap': s.tap(k[1])
+                elif k[0] == 'click': s.tap_xy(*k[1])
+                elif k[0] == 'text': s.text(k[1])
             elif k: s.press(k)
             if s.cal_pts is not None and not s.cal_pts and time.time() - s.cal_t0 > 60: s.cal_pts = None   # no touch seen: give up for now
             if time.time() - last > 2:
                 last = time.time(); s.bg(lambda: api('status'), s.setst)
-            s.lcd.show(s.render())
+            im = s.render(); s.frame = im
+            s.lcd.show(im if S == 1 else im.resize((W, H), Image.NEAREST))
     def setst(s, r):
         if 'temp' in r: s.st = r; s.wh = (s.wh + [r.get('watts', 0)])[-30:]
 
+KEYS = {'up', 'down', 'left', 'right', 'esc', 'edit', 'view', 'run', 'power', 'enter', 'backspace', 'home'}
+class WebH(BaseHTTPRequestHandler):  # 127.0.0.1 only; flipd relays it (with auth) to the web page
+    ui = None
+    def log_message(s, *a): pass
+    def do_GET(s):
+        u = urlparse(s.path)
+        if u.path != '/frame.png' or s.ui.frame is None: return s.send_error(404)
+        sc = max(1, min(6, int((parse_qs(u.query).get('s') or ['3'])[0]))); im = s.ui.frame; b = io.BytesIO()
+        im.resize((im.width * sc, im.height * sc), Image.NEAREST).save(b, 'PNG'); b = b.getvalue()
+        s.send_response(200); s.send_header('Content-Type', 'image/png'); s.send_header('X-Logical', f'{LW}x{LH}'); s.send_header('Content-Length', str(len(b))); s.end_headers(); s.wfile.write(b)
+    def do_POST(s):
+        try: d = json.loads(s.rfile.read(int(s.headers.get('Content-Length', 0))) or '{}')
+        except ValueError: return s.send_error(400)
+        u = urlparse(s.path).path
+        if u == '/key':
+            if d.get('text'): s.ui.q.put(('text', str(d['text'])[:1]))
+            elif d.get('k') in KEYS: s.ui.q.put(d['k'])
+        elif u == '/click': s.ui.q.put(('click', (int(d['x']), int(d['y']))))
+        s.send_response(200); s.send_header('Content-Length', '2'); s.end_headers(); s.wfile.write(b'ok')
+
 def main():
-    ui = UI()
+    ui = UI(); WebH.ui = ui
+    try: threading.Thread(target=ThreadingHTTPServer(('127.0.0.1', int(C.get('ui_port', 8081))), WebH).serve_forever, daemon=True).start()
+    except OSError as e: print('web frame server failed:', e)
     if SIM:
         keys = dict(w='up', s='down', a='left', d='right', r='run', e='edit', v='view', q='esc')
         def feed():
@@ -392,13 +493,15 @@ def main():
                 else: [ui.q.put(keys[ch]) for ch in line.strip() if ch in keys]
         threading.Thread(target=feed, daemon=True).start()
     else:
-        if TOUCH: Touch(ui.q).start()
-        if C.get('buttons'):
-            from gpiozero import Button
-            for name, pin in C['buttons'].items():
-                b = Button(pin, pull_up=True, bounce_time=.03); b.when_pressed = lambda n=name: ui.q.put(n)
-                if name in ('up', 'down', 'left', 'right'): b.hold_time = .4; b.hold_repeat = True; b.when_held = lambda n=name: ui.q.put(n)
-                globals().setdefault('_btns', []).append(b)
+        try:
+            if TOUCH: Touch(ui.q).start()
+            if C.get('buttons'):
+                from gpiozero import Button
+                for name, pin in C['buttons'].items():
+                    b = Button(pin, pull_up=True, bounce_time=.03); b.when_pressed = lambda n=name: ui.q.put(n)
+                    if name in ('up', 'down', 'left', 'right'): b.hold_time = .4; b.hold_repeat = True; b.when_held = lambda n=name: ui.q.put(n)
+                    globals().setdefault('_btns', []).append(b)
+        except Exception as e: print('touch/buttons unavailable:', e)
     ui.loop()
 
 if __name__ == '__main__': main()
