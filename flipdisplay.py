@@ -134,7 +134,7 @@ class UI:
         s.cal = None; s.cal_pts = None; s.cal_t0 = time.time()
         try: s.cal = json.load(open('/etc/flipos/touch.json'))
         except (OSError, ValueError): pass
-        if TOUCH and not SIM and not s.cal: s.cal_pts = []
+        if TOUCH and not SIM and not s.cal and not os.path.exists('/etc/flipos/touch.skipped'): s.cal_pts = []
         s.cfg = dict(up_ssid='', up_pass='', ap_ssid='FlipOS', ap_pass='', down='eth0', freq=98.0, mode='wbfm', on=False)
         try: s.cfg.update(json.load(open('/etc/flipos/ui.json')))
         except (OSError, ValueError): pass
@@ -188,6 +188,7 @@ class UI:
                 b.append(key)
                 if m['page'] == 'ABC': m['page'] = 'abc'
     def press(s, k):
+        if s.cal_pts is not None: return s.skip_cal()
         if s.sleeping: s.sleeping = False; return
         if k == 'home': s.modal = None; s.home(); return
         if k == 'enter': k = 'ok' if (s.modal and 'b' in s.modal) else 'run'
@@ -205,6 +206,7 @@ class UI:
         elif k == 'esc': s.back()
         elif k in c.h: c.h[k](c.i)
     def text(s, ch):  # typed on a real keyboard (web page)
+        if s.cal_pts is not None: return s.skip_cal()
         if s.sleeping: s.sleeping = False; return
         m = s.modal
         if m and 'b' in m: m['b'].append(ch)
@@ -222,7 +224,13 @@ class UI:
         cal = dict(a=a, a0=p0[a], a1=p1[a], b=1 - a, b0=p0[1 - a], b1=p2[1 - a])
         if cal['a1'] == cal['a0'] or cal['b1'] == cal['b0']: s.cal_pts = []; return
         s.cal, s.cal_pts = cal, None
+        try: os.remove('/etc/flipos/touch.skipped')
+        except OSError: pass
         try: json.dump(cal, open('/etc/flipos/touch.json', 'w'))
+        except OSError: pass
+    def skip_cal(s):  # any key or web click leaves calibration; it will not auto-start again (System > Calibrate touch to do it later)
+        s.cal_pts = None
+        try: open('/etc/flipos/touch.skipped', 'w').write('1')
         except OSError: pass
     def scroll(s, d):
         c = s.cur; n = len(c.rows())
@@ -235,6 +243,7 @@ class UI:
             return
         x, y = s.map(raw); s.tap_xy(x // S, y // S)
     def tap_xy(s, x, y):  # logical coordinates
+        if s.cal_pts is not None: return s.skip_cal()
         if s.sleeping: s.sleeping = False; return
         if s.modal: return s.modal_tap(x, y)
         c = s.cur; n = len(c.rows())
@@ -387,7 +396,7 @@ class UI:
     # ---- drawing (everything is drawn on the small logical canvas, then scaled up by whole pixels)
     def render_cal(s, d, im):
         i = len(s.cal_pts); x, y = [(20, 20), (W - 20, 20), (20, H - 20)][i]; x, y = x // S, y // S
-        for t, yy in (('Touch calibration', LH // 2 - FS * 2), (f'Tap the + ({i + 1}/3)', LH // 2)): d.text(((LW - F.getlength(t)) / 2, yy), t, font=F, fill=K)
+        for t, yy in (('Touch calibration', LH // 2 - FS * 2), (f'Tap the + ({i + 1}/3) on the screen', LH // 2), ('Esc / any key / click = skip', LH // 2 + FS * 2)): d.text(((LW - F.getlength(t)) / 2, yy), t, font=F, fill=K)
         d.line((x - 6, y, x + 6, y), fill=K); d.line((x, y - 6, x, y + 6), fill=K)
         return im
     def bar(s, d, labels):  # the five soft keys: Esc, View, Power, Edit, Run
@@ -452,7 +461,7 @@ class UI:
                 elif k[0] == 'click': s.tap_xy(*k[1])
                 elif k[0] == 'text': s.text(k[1])
             elif k: s.press(k)
-            if s.cal_pts is not None and not s.cal_pts and time.time() - s.cal_t0 > 60: s.cal_pts = None   # no touch seen: give up for now
+            if s.cal_pts is not None and not s.cal_pts and time.time() - s.cal_t0 > 60: s.skip_cal()   # no touch seen: give up
             if time.time() - last > 2:
                 last = time.time(); s.bg(lambda: api('status'), s.setst)
             im = s.render(); s.frame = im
