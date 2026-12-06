@@ -62,8 +62,8 @@ The Pi reboots and the screen shows the desktop. That is expected for now — th
 
 ### 3. Install FlipOS
 ```
-git clone https://github.com/LiamLiamLiam123/flipOS-pi.git      # or copy and unzip flipOS-pi.zip
-cd flipOS-pi
+git clone https://github.com/<your-account>/flipos-pi5.git      # or copy and unzip flipos-pi5.zip
+cd flipos-pi5
 sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex
 ```
 This installs the required packages (network tools, nmap, SDR tools, Kodi, cage, Xwayland, CEC tools, Python libraries), adds Plex,
@@ -87,6 +87,7 @@ sudo reboot
 
 ## Using the apps
 
+- **USB keyboard on the device:** arrows move, Enter runs, Esc goes back, Tab opens the power menu, Home goes to the menu, and you can type in prompts.
 - **Touch:** tap a row to open it; tap the five labels at the bottom (Esc, View, Power, Edit, Run); tap the title to go home; tap the power icon (top right) for the power menu.
   Text prompts show an on-screen keyboard. On the web page you can type with a real keyboard.
 - **WiFi Router:** leave *Uplink SSID* empty to use the WiFi the Pi is already on. Choose *Downstream*: `eth0 LAN` or `WiFi AP` (needs an AP password of 8+ characters). Press Run on *Router* to start/stop.
@@ -103,7 +104,7 @@ sudo reboot
 | `/etc/flipos/hdmi.mode` | `desktop`, `kodi` or `off` — what HDMI shows when plugged in |
 | `/etc/flipos/token` | web page access token |
 | `/etc/flipos/ui.json` | saved app settings (router, SDR) |
-| `/etc/flipos/touch.json` / `touch.skipped` | touch calibration / "do not ask again" flag |
+| `/etc/flipos/touch.json` | touch calibration (made on first start; redo from *System → Calibrate touch*) |
 
 Change a setting, then `sudo systemctl restart flipos-display`.
 
@@ -121,7 +122,9 @@ journalctl -u flipos-kodi    -n 40 --no-pager     # Kodi on HDMI
 | Small screen shows the desktop, or the desktop/web page is cut off | LCD-show's setup is still active: run `sudo flipos-lcdshow-cleanup --apply` and reboot. The web page has a compact layout that fits 480×320 |
 | Small screen blank | `ls /dev/fb*` should list `fb1`; run `sudo flipos-lcdshow-cleanup` and check the service log. Without a kernel framebuffer FlipOS drives the panel over raw SPI (needs SPI on: `ls /dev/spidev0.*`) |
 | Touch lands in the wrong place | *System → Calibrate touch* |
-| Stuck on the calibration screen | press any key, click the web page, or wait a minute |
+| Stuck on the calibration screen | tap the three + targets on the real screen, or press any key / click the web page to skip for now (it asks again next start) |
+| No HDMI output | LCD-show can remove the Pi 5's HDMI graphics driver line: run `sudo flipos-lcdshow-cleanup` (report), then `--apply`, and reboot. Check `journalctl -u lightdm -n 40 --no-pager` |
+| Touch does nothing | calibrate on the real screen (the first-start screen, or *System → Calibrate touch*). A USB keyboard also works on the device: arrows, Enter, Esc, Backspace, Tab = power menu |
 | Web page says it can't reach the Pi | open it with `?token=…` (`sudo cat /etc/flipos/token`) |
 | Kodi does not start | `sudo apt install -y kodi cage xwayland`, then pick Kodi in *HDMI / Media* |
 | TV turns off when leaving Kodi | In Kodi: Settings → System → Input → Peripherals → CEC Adapter → set "power off devices when stopping Kodi" to not power off |
@@ -130,7 +133,7 @@ journalctl -u flipos-kodi    -n 40 --no-pager     # Kodi on HDMI
 | Wrong password | the Pi login is the username/password you set in Raspberry Pi Imager (`flipper` in the examples). The `flip` helper account has no password unless you set one: `sudo passwd flip` |
 
 ## Build a flashable image (optional, untested)
-`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipOS-pi.img.xz` for Imager → *Use custom*.
+`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipos-pi5.img.xz` for Imager → *Use custom*.
 Login `flip` / `flipos` (change it). The image does **not** include the third-party screen driver; run LCD-show after first boot, then `sudo flipos-lcdshow-cleanup --apply`.
 
 ## Repository layout
@@ -156,4 +159,4 @@ sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/lo
 ```
 
 ## Credits and license
-Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs.
+Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs. Choose and add a license before publishing.

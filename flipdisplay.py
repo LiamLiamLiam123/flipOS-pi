@@ -122,6 +122,38 @@ class EvTouch(threading.Thread):  # touch through the kernel ads7846 input devic
             elif ev.type == e.EV_KEY and ev.code == e.BTN_TOUCH: pending = ev.value == 1
             elif ev.type == e.EV_SYN and pending and x is not None and y is not None: pending = False; s.q.put(('tap', (x, y)))
 
+class EvKeys(threading.Thread):  # any USB keyboard controls the UI: arrows, Enter, Esc, Backspace, Home, Tab = power menu, typing in prompts
+    def __init__(s, q):
+        super().__init__(daemon=True)
+        import evdev
+        s.q = q; s.ev = evdev; e = evdev.ecodes; s.seen = set()
+        s.sp = {e.KEY_UP: 'up', e.KEY_DOWN: 'down', e.KEY_LEFT: 'left', e.KEY_RIGHT: 'right', e.KEY_ENTER: 'enter', e.KEY_KPENTER: 'enter',
+                e.KEY_ESC: 'esc', e.KEY_BACKSPACE: 'backspace', e.KEY_HOME: 'home', e.KEY_TAB: 'power'}
+        s.ch = {getattr(e, 'KEY_' + c.upper()): (c, c.upper()) for c in 'abcdefghijklmnopqrstuvwxyz'}
+        for d, sh in zip('1234567890', '!@#$%^&*()'): s.ch[getattr(e, 'KEY_' + d)] = (d, sh)
+        for n, p in dict(MINUS='-_', EQUAL='=+', DOT='.>', COMMA=',<', SLASH='/?', SEMICOLON=';:', APOSTROPHE='\'"', SPACE='  ', LEFTBRACE='[{', RIGHTBRACE=']}', BACKSLASH='\\|', GRAVE='`~').items(): s.ch[getattr(e, 'KEY_' + n)] = (p[0], p[1])
+    def watch(s, dev):
+        e = s.ev.ecodes; shift = False
+        try:
+            for ev in dev.read_loop():
+                if ev.type != e.EV_KEY: continue
+                if ev.code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT): shift = ev.value > 0; continue
+                if ev.value == 0: continue
+                if ev.code in s.sp: s.q.put(s.sp[ev.code])
+                elif ev.code in s.ch: s.q.put(('text', s.ch[ev.code][1 if shift else 0]))
+        except OSError: pass
+        s.seen.discard(dev.path)
+    def run(s):
+        e = s.ev.ecodes
+        while True:
+            for p in s.ev.list_devices():
+                if p in s.seen: continue
+                try:
+                    d = s.ev.InputDevice(p)
+                    if e.KEY_A in d.capabilities().get(e.EV_KEY, []): s.seen.add(p); threading.Thread(target=s.watch, args=(d,), daemon=True).start()
+                except OSError: pass
+            time.sleep(5)
+
 class Touch(threading.Thread):  # XPT2046 on SPI CE1, pen IRQ on a GPIO; puts ('tap', (rawx, rawy)) on the queue
     def __init__(s, q):
         super().__init__(daemon=True)
@@ -183,7 +215,9 @@ class UI:
         s.cal = None; s.cal_pts = None; s.cal_t0 = time.time()
         try: s.cal = json.load(open('/etc/flipos/touch.json'))
         except (OSError, ValueError): pass
-        if TOUCH and not SIM and not s.cal and not os.path.exists('/etc/flipos/touch.skipped'): s.cal_pts = []
+        try: os.remove('/etc/flipos/touch.skipped')    # older versions made skipping permanent, which left touch uncalibrated
+        except OSError: pass
+        if TOUCH and not SIM and not s.cal: s.cal_pts = []
         s.cfg = dict(up_ssid='', up_pass='', ap_ssid='FlipOS', ap_pass='', down='eth0', freq=98.0, mode='wbfm', on=False)
         try: s.cfg.update(json.load(open('/etc/flipos/ui.json')))
         except (OSError, ValueError): pass
@@ -265,7 +299,7 @@ class UI:
     # ---- touch (physical panel -> logical coordinates)
     def map(s, raw):
         c = s.cal
-        if not c: return raw
+        if not c: return int(min(W - 1, max(0, raw[0] * W / 4095))), int(min(H - 1, max(0, raw[1] * H / 4095)))   # rough default until calibrated
         x = 20 + (raw[c['a']] - c['a0']) / (c['a1'] - c['a0']) * (W - 40); y = 20 + (raw[c['b']] - c['b0']) / (c['b1'] - c['b0']) * (H - 40)
         return int(min(W - 1, max(0, x))), int(min(H - 1, max(0, y)))
     def finish_cal(s):
@@ -273,14 +307,10 @@ class UI:
         cal = dict(a=a, a0=p0[a], a1=p1[a], b=1 - a, b0=p0[1 - a], b1=p2[1 - a])
         if cal['a1'] == cal['a0'] or cal['b1'] == cal['b0']: s.cal_pts = []; return
         s.cal, s.cal_pts = cal, None
-        try: os.remove('/etc/flipos/touch.skipped')
-        except OSError: pass
         try: json.dump(cal, open('/etc/flipos/touch.json', 'w'))
         except OSError: pass
-    def skip_cal(s):  # any key or web click leaves calibration; it will not auto-start again (System > Calibrate touch to do it later)
+    def skip_cal(s):  # leaves calibration for this session only; it asks again next start until it is done
         s.cal_pts = None
-        try: open('/etc/flipos/touch.skipped', 'w').write('1')
-        except OSError: pass
     def scroll(s, d):
         c = s.cur; n = len(c.rows())
         if c.sel: c.i = max(0, min(n - 1, c.i + d * max(1, s.V - 1)))
@@ -445,7 +475,7 @@ class UI:
     # ---- drawing (everything is drawn on the small logical canvas, then scaled up by whole pixels)
     def render_cal(s, d, im):
         i = len(s.cal_pts); x, y = [(20, 20), (W - 20, 20), (20, H - 20)][i]; x, y = x // S, y // S
-        for t, yy in (('Touch calibration', LH // 2 - FS * 2), (f'Tap the + ({i + 1}/3) on the screen', LH // 2), ('Esc / any key / click = skip', LH // 2 + FS * 2)): d.text(((LW - F.getlength(t)) / 2, yy), t, font=F, fill=K)
+        for t, yy in (('Touch calibration', LH // 2 - FS * 2), (f'Tap the + ({i + 1}/3) on the screen', LH // 2), ('Esc / any key = skip for now', LH // 2 + FS * 2)): d.text(((LW - F.getlength(t)) / 2, yy), t, font=F, fill=K)
         d.line((x - 6, y, x + 6, y), fill=K); d.line((x, y - 6, x, y + 6), fill=K)
         return im
     def bar(s, d, labels):  # the five soft keys: Esc, View, Power, Edit, Run
@@ -551,6 +581,8 @@ def main():
                 else: [ui.q.put(keys[ch]) for ch in line.strip() if ch in keys]
         threading.Thread(target=feed, daemon=True).start()
     else:
+        try: EvKeys(ui.q).start()
+        except Exception as e: print('keyboard input unavailable:', e)
         try:
             if TOUCH:
                 try: EvTouch(ui.q).start()
