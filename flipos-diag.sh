@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# One-paste report for FlipOS screen / HDMI / touch problems.   Run:  sudo flipos-diag     (also saved to ~/flipos-diag.txt)
+[ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
+OUT="${SUDO_USER:+/home/$SUDO_USER}"; OUT="${OUT:-$HOME}/flipos-diag.txt"
+BOOT=/boot/firmware; [ -d "$BOOT" ] || BOOT=/boot
+{
+echo "## versions (want 1 and 1)"; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
+echo "## os / kernel"; . /etc/os-release; echo "$PRETTY_NAME  $(uname -r)"; tr -d '\0' </proc/device-tree/model 2>/dev/null; echo
+echo "## framebuffers"; for f in /sys/class/graphics/fb[0-9]*; do [ -e "$f/name" ] && echo "$(basename $f) $(cat $f/name) $(cat $f/virtual_size)"; done
+echo "## HDMI connectors"; for s in /sys/class/drm/card*-*/status; do echo "$s $(cat $s)"; done; ls /dev/dri 2>&1
+echo "## config.txt"; grep -vE '^\s*(#|$)' "$BOOT/config.txt"
+echo "## cmdline"; cat "$BOOT/cmdline.txt"
+echo "## services"; echo "default target: $(systemctl get-default)"; for u in lightdm flipos-daemon flipos-display flipos-kodi; do echo "$u: $(systemctl is-active $u)"; done; echo "hdmi.mode: $(cat /etc/flipos/hdmi.mode 2>&1)"
+echo "## flipos-display log"; journalctl -u flipos-display -n 25 --no-pager
+echo "## lightdm log"; journalctl -u lightdm -n 20 --no-pager; tail -n 15 /var/log/lightdm/lightdm.log 2>/dev/null
+echo "## desktop processes"; ps -eo pid,user,args | grep -E "Xorg|Xwayland|lightdm|labwc|wayfire|startx|pcmanfm|cage" | grep -v grep | cut -c1-120
+echo "## input devices"; grep -iE -B1 -A5 "ads7846|touch" /proc/bus/input/devices; ls /dev/input
+echo "## kernel messages"; dmesg 2>/dev/null | grep -iE "ili9486|fbtft|ads7846|tft35a|vc4|hdmi|drm|fb1" | tail -30
+echo "## flipos config"; cat /etc/flipos/display.json 2>&1; ls -la /etc/flipos
+} 2>&1 | tee "$OUT"
+echo; echo "Saved to $OUT - paste its contents into the chat."
