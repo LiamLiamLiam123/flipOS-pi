@@ -62,7 +62,7 @@ The Pi reboots and the screen shows the desktop. That is expected for now — th
 
 ### 3. Install FlipOS
 ```
-git clone https://github.com/<your-account>/flipos-pi5.git      # or copy and unzip flipos-pi5.zip
+git clone https://github.com/LiamLiamLiam123/flipos-pi5.git      # or copy and unzip flipos-pi5.zip
 cd flipos-pi5
 sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex
 ```
@@ -159,4 +159,4 @@ sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/lo
 ```
 
 ## Credits and license
-Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs. Choose and add a license before publishing.
+Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs.
