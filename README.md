@@ -62,8 +62,8 @@ The Pi reboots and the screen shows the desktop. That is expected for now — th
 
 ### 3. Install FlipOS
 ```
-git clone https://github.com/LiamLiamLiam123/flipos-pi5.git      # or copy and unzip flipos-pi5.zip
-cd flipos-pi5
+git clone https://github.com/LiamLiamLiam123/flipOS-pi.git      # or copy and unzip flipOS-pi.zip
+cd flipOS-pi
 sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex
 ```
 This installs the required packages (network tools, nmap, SDR tools, Kodi, cage, Xwayland, CEC tools, Python libraries), adds Plex,
@@ -133,7 +133,7 @@ journalctl -u flipos-kodi    -n 40 --no-pager     # Kodi on HDMI
 | Wrong password | the Pi login is the username/password you set in Raspberry Pi Imager (`flipper` in the examples). The `flip` helper account has no password unless you set one: `sudo passwd flip` |
 
 ## Build a flashable image (optional, untested)
-`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipos-pi5.img.xz` for Imager → *Use custom*.
+`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipOS-pi.img.xz` for Imager → *Use custom*.
 Login `flip` / `flipos` (change it). The image does **not** include the third-party screen driver; run LCD-show after first boot, then `sudo flipos-lcdshow-cleanup --apply`.
 
 ## Repository layout
