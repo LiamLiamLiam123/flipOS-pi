@@ -33,7 +33,8 @@ def status():
     return dict(host=os.uname().nodename, ip=sh(['hostname', '-I']).split(' ')[0],
                 temp=int(rd('/sys/class/thermal/thermal_zone0/temp', '0')) / 1000,
                 load=os.getloadavg()[0], mem=round(used), watts=watts(),
-                disk=round(100 * shutil.disk_usage('/').used / shutil.disk_usage('/').total), up=int(float(rd('/proc/uptime', '0').split()[0])))
+                disk=round(100 * shutil.disk_usage('/').used / shutil.disk_usage('/').total), up=int(float(rd('/proc/uptime', '0').split()[0])),
+                hdmi_active=any(l == 'active' for l in sh(['systemctl', 'is-active', 'lightdm', 'flipos-kodi']).split()))
 
 # ---- 1. WiFi router: wlan0 = uplink (STA), downstream = eth0 or a virtual AP on the same radio
 def nm_names(*a): return sh(['nmcli', '-t', '-f', 'NAME', 'con', 'show', *a]).splitlines()
@@ -144,21 +145,32 @@ def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV agai
     cec('on 0'); cec('as')
 
 HDMI_SETTLE = 3
+UP = {'lightdm': 'labwc|wayfire|openbox|lxsession|pcmanfm|wf-panel-pi|lxpanel|Xorg|Xwayland|sway|mutter|xfce4-session', 'flipos-kodi': 'kodi'}
+def hdmi_up(unit):  # is the picture really there (a desktop/Kodi process of the 'flip' user), not just a running service?
+    p = sh(['pgrep', '-u', 'flip', UP[unit]]).split()
+    return bool(p) and p[0].isdigit()
+
 def _hdmi_apply():
     mode = rd(HDMI_MODE, 'desktop')
     want = None if (not hdmi_connected() or mode == 'off') else ('flipos-kodi' if mode == 'kodi' else 'lightdm')
     act = lambda u: sh(['systemctl', 'is-active', u])
-    if want and act(want) == 'active' and all(act(u) == 'inactive' for u in ('flipos-kodi', 'lightdm') if u != want): return
+    if want and act(want) == 'active' and hdmi_up(want) and all(act(u) == 'inactive' for u in ('flipos-kodi', 'lightdm') if u != want): return
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
         time.sleep(.5)
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
-    if want:                                                                         # 3. start the one you picked
+    for _ in range(3):                                                               # 3. start the one you picked, and check it came up
+        if not want: return
         sh(['systemctl', 'reset-failed', want]); sh(['systemctl', 'start', want], 40)
-        threading.Timer(6, tv_wake).start()    # wake the TV and select this input after every switch
+        for _ in range(24):
+            time.sleep(.5)
+            if act(want) == 'active' and hdmi_up(want):
+                threading.Timer(2, tv_wake).start(); return                          # wake the TV and select this input
+        sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)                 # did not come up: stop, settle, try again
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
+    sh(['systemctl', 'is-system-running', '--wait'], 90)   # at boot: let the system finish starting first
     last = None
     while True:
         cur = (hdmi_connected(), rd(HDMI_MODE, 'desktop'))

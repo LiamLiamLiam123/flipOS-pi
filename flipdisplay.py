@@ -122,11 +122,11 @@ class EvTouch(threading.Thread):  # touch through the kernel ads7846 input devic
             elif ev.type == e.EV_KEY and ev.code == e.BTN_TOUCH: pending = ev.value == 1
             elif ev.type == e.EV_SYN and pending and x is not None and y is not None: pending = False; s.q.put(('tap', (x, y)))
 
-class EvKeys(threading.Thread):  # any USB keyboard controls the UI: arrows, Enter, Esc, Backspace, Home, Tab = power menu, typing in prompts
-    def __init__(s, q):
+class EvKeys(threading.Thread):  # (ignored while a desktop/Kodi is showing on HDMI - the keyboard belongs to that) any USB keyboard controls the UI: arrows, Enter, Esc, Backspace, Home, Tab = power menu, typing in prompts
+    def __init__(s, q, ui):
         super().__init__(daemon=True)
         import evdev
-        s.q = q; s.ev = evdev; e = evdev.ecodes; s.seen = set()
+        s.q = q; s.ui = ui; s.ev = evdev; e = evdev.ecodes; s.seen = set()
         s.sp = {e.KEY_UP: 'up', e.KEY_DOWN: 'down', e.KEY_LEFT: 'left', e.KEY_RIGHT: 'right', e.KEY_ENTER: 'enter', e.KEY_KPENTER: 'enter',
                 e.KEY_ESC: 'esc', e.KEY_BACKSPACE: 'backspace', e.KEY_HOME: 'home', e.KEY_TAB: 'power'}
         s.ch = {getattr(e, 'KEY_' + c.upper()): (c, c.upper()) for c in 'abcdefghijklmnopqrstuvwxyz'}
@@ -138,7 +138,7 @@ class EvKeys(threading.Thread):  # any USB keyboard controls the UI: arrows, Ent
             for ev in dev.read_loop():
                 if ev.type != e.EV_KEY: continue
                 if ev.code in (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT): shift = ev.value > 0; continue
-                if ev.value == 0: continue
+                if ev.value == 0 or s.ui.hdmi_active: continue
                 if ev.code in s.sp: s.q.put(s.sp[ev.code])
                 elif ev.code in s.ch: s.q.put(('text', s.ch[ev.code][1 if shift else 0]))
         except OSError: pass
@@ -211,7 +211,7 @@ class UI:
         try: s.lcd = make_lcd()
         except Exception as e: print('LCD init failed, web UI only:', e); s.lcd = NullLCD()
         s.q = queue.Queue(); s.st = dict(temp=0, watts=0, ip='-', host='flipos', load=0, mem=0, disk=0, up=0); s.wh = []
-        s.cols = int((LW - 6) // CW); s.V = 8; s.modal = None; s.play = False; s.timer = None; s.stack = []; s.frame = None; s.sleeping = False
+        s.cols = int((LW - 6) // CW); s.V = 8; s.modal = None; s.play = False; s.timer = None; s.stack = []; s.frame = None; s.sleeping = False; s.hdmi_active = False
         s.cal = None; s.cal_pts = None; s.cal_t0 = time.time()
         try: s.cal = json.load(open('/etc/flipos/touch.json'))
         except (OSError, ValueError): pass
@@ -546,7 +546,7 @@ class UI:
             im = s.render(); s.frame = im
             s.lcd.show(im if S == 1 else im.resize((W, H), Image.NEAREST))
     def setst(s, r):
-        if 'temp' in r: s.st = r; s.wh = (s.wh + [r.get('watts', 0)])[-30:]
+        if 'temp' in r: s.hdmi_active = bool(r.get('hdmi_active')); s.st = r; s.wh = (s.wh + [r.get('watts', 0)])[-30:]
 
 KEYS = {'up', 'down', 'left', 'right', 'esc', 'edit', 'view', 'run', 'power', 'enter', 'backspace', 'home'}
 class WebH(BaseHTTPRequestHandler):  # 127.0.0.1 only; flipd relays it (with auth) to the web page
@@ -581,7 +581,7 @@ def main():
                 else: [ui.q.put(keys[ch]) for ch in line.strip() if ch in keys]
         threading.Thread(target=feed, daemon=True).start()
     else:
-        try: EvKeys(ui.q).start()
+        try: EvKeys(ui.q, ui).start()
         except Exception as e: print('keyboard input unavailable:', e)
         try:
             if TOUCH:
