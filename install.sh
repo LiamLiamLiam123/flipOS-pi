@@ -9,7 +9,7 @@ apt-get update
 # required packages (install aborts here if any is missing, so you never end up without Kodi)
 apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl rtl-sdr alsa-utils ffmpeg gnupg \
   kodi cage xwayland cec-utils \
-  python3-spidev python3-pil python3-numpy python3-gpiozero python3-lgpio fonts-dejavu-core
+  python3-spidev python3-evdev python3-pil python3-numpy python3-gpiozero python3-lgpio fonts-dejavu-core
 
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
@@ -39,6 +39,7 @@ id flip &>/dev/null || useradd -m -G video,render,input,audio,plugdev flip
 install -d /opt/flipos /etc/flipos
 cp -r "$SRC/flipd.py" "$SRC/flipdisplay.py" "$SRC/ui" /opt/flipos/
 install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
+install -m 755 "$SRC/flipos-lcdshow-cleanup.sh" /usr/local/bin/flipos-lcdshow-cleanup
 if [ ! -f /etc/flipos/display.json ] || { grep -q '"driver": "st7789"' /etc/flipos/display.json && grep -q '"rst": 27' /etc/flipos/display.json && grep -q '"bl": 18' /etc/flipos/display.json; }; then
   [ -f /etc/flipos/display.json ] && cp /etc/flipos/display.json /etc/flipos/display.json.bak   # was the untouched old default
   cp "$SRC/display.example.json" /etc/flipos/display.json                                      # 3.5" 480x320 RPi LCD + XPT2046 touch

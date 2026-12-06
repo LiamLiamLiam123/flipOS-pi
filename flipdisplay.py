@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
-import io, json, os, queue, re, sys, threading, time, urllib.request
+import glob, io, json, os, queue, re, sys, threading, time, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 C = dict(driver='ili9486', width=480, height=320, rotation=90, spi_bus=0, spi_dev=0, speed=16000000, dc=24, rst=25, bl=None,
-         xoff=0, yoff=0, invert=None, bgr=False, buttons={}, touch=dict(bus=0, dev=1, irq=17), ui_port=8081, font_file=None, font_size=None)
+         xoff=0, yoff=0, invert=None, bgr=False, buttons={}, touch=dict(bus=0, dev=1, irq=17), ui_port=8081, font_file=None, font_size=None, fb='auto')
 try: C.update(json.load(open('/etc/flipos/display.json')))
 except (OSError, ValueError): pass
 SIM = bool(os.environ.get('FLIPDISPLAY_SIM'))
@@ -70,8 +70,57 @@ class LCD:
         s.cmd(0x2A, bytes([X0 >> 8, X0 & 255, X1 >> 8, X1 & 255])); s.cmd(0x2B, bytes([Y0 >> 8, Y0 & 255, Y1 >> 8, Y1 & 255]))
         s.cmd(0x2C, sub.astype('>u2').tobytes(), raw=True)
 
+def find_fb():  # a framebuffer made by a kernel SPI panel driver (fbtft / goodtft LCD-show / waveshare overlay)
+    for p in sorted(glob.glob('/sys/class/graphics/fb[0-9]*')):
+        try: n = open(p + '/name').read().strip().lower()
+        except OSError: continue
+        if any(t in n for t in ('ili', 'st77', 'tft', 'spi', 'waveshare', 'piscreen', 'hx83', 'ssd', 'mipi')): return '/dev/' + os.path.basename(p)
+    return None
+
+class FbLCD:  # draws into /dev/fbN; the kernel driver does all the panel-specific setup
+    def __init__(s, path, geom=None):
+        s.last = None; s.f = open(path, 'r+b', buffering=0)
+        if geom: s.vw, s.vh, s.bpp = geom
+        else:
+            b = '/sys/class/graphics/' + os.path.basename(path)
+            s.vw, s.vh = [int(x) for x in open(b + '/virtual_size').read().strip().split(',')]; s.bpp = int(open(b + '/bits_per_pixel').read())
+        print(f'using framebuffer {path} {s.vw}x{s.vh} {s.bpp}bpp', flush=True)
+    def show(s, img):
+        if img.size != (s.vw, s.vh): img = img.resize((s.vw, s.vh), Image.NEAREST)
+        a = np.asarray(img.convert('RGB'), dtype=np.uint16)
+        if s.bpp == 16: buf = (((a[..., 0] & 0xF8) << 8) | ((a[..., 1] & 0xFC) << 3) | (a[..., 2] >> 3)).astype('<u2').tobytes()
+        else: buf = np.dstack([a[..., 2], a[..., 1], a[..., 0], np.full(a.shape[:2], 255, np.uint16)]).astype(np.uint8).tobytes()
+        if buf == s.last: return
+        s.last = buf; s.f.seek(0); s.f.write(buf)
+
+def make_lcd():
+    fb = C.get('fb', 'auto')
+    if not SIM and fb != 'off':
+        path = find_fb() if fb == 'auto' else fb
+        if path:
+            try: return FbLCD(path)
+            except Exception as e: print('framebuffer unusable, using raw SPI:', e, flush=True)
+    return LCD()
+
 class NullLCD:
     def show(s, img): pass
+
+class EvTouch(threading.Thread):  # touch through the kernel ads7846 input device (when a kernel overlay owns the panel)
+    def __init__(s, q):
+        super().__init__(daemon=True)
+        import evdev
+        s.e = evdev.ecodes; s.q = q; s.dev = None
+        for p in evdev.list_devices():
+            d = evdev.InputDevice(p)
+            if 'ads7846' in d.name.lower() or 'touch' in d.name.lower(): s.dev = d; break
+        if not s.dev: raise OSError('no touch input device')
+    def run(s):
+        e = s.e; x = y = None; pending = False
+        for ev in s.dev.read_loop():
+            if ev.type == e.EV_ABS and ev.code == e.ABS_X: x = ev.value
+            elif ev.type == e.EV_ABS and ev.code == e.ABS_Y: y = ev.value
+            elif ev.type == e.EV_KEY and ev.code == e.BTN_TOUCH: pending = ev.value == 1
+            elif ev.type == e.EV_SYN and pending and x is not None and y is not None: pending = False; s.q.put(('tap', (x, y)))
 
 class Touch(threading.Thread):  # XPT2046 on SPI CE1, pen IRQ on a GPIO; puts ('tap', (rawx, rawy)) on the queue
     def __init__(s, q):
@@ -127,7 +176,7 @@ class Scr:
 
 class UI:
     def __init__(s):
-        try: s.lcd = LCD()
+        try: s.lcd = make_lcd()
         except Exception as e: print('LCD init failed, web UI only:', e); s.lcd = NullLCD()
         s.q = queue.Queue(); s.st = dict(temp=0, watts=0, ip='-', host='flipos', load=0, mem=0, disk=0, up=0); s.wh = []
         s.cols = int((LW - 6) // CW); s.V = 8; s.modal = None; s.play = False; s.timer = None; s.stack = []; s.frame = None; s.sleeping = False
@@ -503,7 +552,9 @@ def main():
         threading.Thread(target=feed, daemon=True).start()
     else:
         try:
-            if TOUCH: Touch(ui.q).start()
+            if TOUCH:
+                try: EvTouch(ui.q).start()
+                except Exception: Touch(ui.q).start()    # no kernel touch driver: read the XPT2046 directly
             if C.get('buttons'):
                 from gpiozero import Button
                 for name, pin in C['buttons'].items():
