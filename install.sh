@@ -14,9 +14,9 @@ apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
 for p in lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
-  if apt-cache show "$p" >/dev/null 2>&1; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
+  if apt-cache policy "$p" 2>/dev/null | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
-apt-get install -y $OPT || echo "WARNING: some desktop/media packages failed to install"
+for p in $OPT; do apt-get install -y "$p" || echo "WARNING: $p failed to install"; done
 [ -n "$SKIP" ] && echo "Not available on this release (skipped):$SKIP"
 dpkg -s lightdm >/dev/null 2>&1 || echo "WARNING: lightdm missing - HDMI desktop will not work"
 for p in kodi cage xwayland; do dpkg -s "$p" >/dev/null 2>&1 || { echo "ERROR: $p did not install"; exit 1; }; done
@@ -55,6 +55,14 @@ CT=/boot/firmware/config.txt; [ -f "$CT" ] || CT=/boot/config.txt
 grep -q '^dtparam=spi=on' "$CT" || echo 'dtparam=spi=on' >> "$CT"
 
 # desktop starts on demand when HDMI is plugged in (see flipd hdmi_watch)
+mkdir -p /etc/X11/xorg.conf.d      # touching the small screen must not move the desktop's mouse pointer on HDMI
+cat > /etc/X11/xorg.conf.d/90-flipos-ignore-touch.conf <<'U'
+Section "InputClass"
+    Identifier "FlipOS: GPIO screen touch belongs to FlipOS"
+    MatchProduct "ADS7846"
+    Option "Ignore" "on"
+EndSection
+U
 mkdir -p /etc/lightdm/lightdm.conf.d
 SESS=""
 [ -f /usr/share/wayland-sessions/rpd-labwc.desktop ] && SESS=rpd-labwc

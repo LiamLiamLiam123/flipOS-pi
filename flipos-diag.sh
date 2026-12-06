@@ -4,15 +4,19 @@
 OUT="${SUDO_USER:+/home/$SUDO_USER}"; OUT="${OUT:-$HOME}/flipos-diag.txt"
 BOOT=/boot/firmware; [ -d "$BOOT" ] || BOOT=/boot
 {
-echo "## versions (want 1 and 1)"; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
+echo "## versions (want 2026-12-06e twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
 echo "## os / kernel"; . /etc/os-release; echo "$PRETTY_NAME  $(uname -r)"; tr -d '\0' </proc/device-tree/model 2>/dev/null; echo
 echo "## framebuffers"; for f in /sys/class/graphics/fb[0-9]*; do [ -e "$f/name" ] && echo "$(basename $f) $(cat $f/name) $(cat $f/virtual_size)"; done
 echo "## HDMI connectors"; for s in /sys/class/drm/card*-*/status; do echo "$s $(cat $s)"; done; ls /dev/dri 2>&1
 echo "## config.txt"; grep -vE '^\s*(#|$)' "$BOOT/config.txt"
 echo "## cmdline"; cat "$BOOT/cmdline.txt"
 echo "## services"; echo "default target: $(systemctl get-default)"; for u in lightdm flipos-daemon flipos-display flipos-kodi; do echo "$u: $(systemctl is-active $u)"; done; echo "hdmi.mode: $(cat /etc/flipos/hdmi.mode 2>&1)"
+echo "## flipos-daemon log"; journalctl -u flipos-daemon -n 25 --no-pager
 echo "## flipos-display log"; journalctl -u flipos-display -n 25 --no-pager
 echo "## lightdm log"; journalctl -u lightdm -n 20 --no-pager; tail -n 15 /var/log/lightdm/lightdm.log 2>/dev/null
+echo "## lightdm config"; cat /etc/lightdm/lightdm.conf 2>/dev/null; for f in /etc/lightdm/lightdm.conf.d/* /usr/share/lightdm/lightdm.conf.d/*; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done
+echo "## greeter / session logs"; ls -la /var/log/lightdm 2>/dev/null; tail -n 25 /var/log/lightdm/seat0-greeter.log 2>/dev/null; for h in /home/*; do [ -f "$h/.xsession-errors" ] && { echo "--- $h/.xsession-errors"; tail -n 20 "$h/.xsession-errors"; }; done
+echo "## session / crash messages this boot"; journalctl -b --no-pager 2>/dev/null | grep -iE "labwc|wayfire|lightdm|polkit|segfault|coredump|session" | tail -40
 echo "## desktop processes"; ps -eo pid,user,args | grep -E "Xorg|Xwayland|lightdm|labwc|wayfire|startx|pcmanfm|cage" | grep -v grep | cut -c1-120
 echo "## input devices"; grep -iE -B1 -A5 "ads7846|touch" /proc/bus/input/devices; ls /dev/input
 echo "## kernel messages"; dmesg 2>/dev/null | grep -iE "ili9486|fbtft|ads7846|tft35a|vc4|hdmi|drm|fb1" | tail -30

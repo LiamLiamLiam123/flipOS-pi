@@ -15,7 +15,7 @@ echo "== kernel command line:"; cat "$CMD"
 echo "== boot target: $(systemctl get-default)   lightdm: enabled=$(systemctl is-enabled lightdm 2>&1) active=$(systemctl is-active lightdm 2>&1)"
 echo "== desktop / X processes running now:"; ps -eo pid,user,args | grep -E "Xorg|Xwayland|lightdm|labwc|wayfire|startx|xinit|pcmanfm|lxsession|openbox" | grep -v grep | cut -c1-110 || true
 echo "== lightdm log (last lines):"; tail -n 8 /var/log/lightdm/lightdm.log 2>/dev/null || echo "  none"
-echo "== autostart leftovers (startx / fbcp / LCD-show):"; grep -nE "startx|fbcp|LCD-show" /etc/rc.local /home/*/.bash_profile /home/*/.profile /home/*/.xinitrc /root/.bash_profile 2>/dev/null || echo "  none"
+echo "== autostart leftovers (startx / fbcp / LCD-show):"; grep -nE "^[^#]*(startx|fbcp|LCD-show)" /etc/rc.local /home/*/.bash_profile /home/*/.profile /home/*/.xinitrc /root/.bash_profile 2>/dev/null || echo "  none"
 echo "== X11 config files:"; ls /etc/X11/xorg.conf.d /usr/share/X11/xorg.conf.d 2>/dev/null
 echo "== touch / keyboard input devices:"; grep -iE "ads7846|touch|keyboard" /proc/bus/input/devices || echo "  none"
 echo; echo "== fixes:"
@@ -24,9 +24,9 @@ grep -qE "^(hdmi_(force_hotplug|group|mode|cvt|drive|ignore_hotplug|safe)|displa
 grep -q "fbcon=" "$CMD" && act "bak '$CMD'; sed -i -E 's/ ?fbcon=[^ ]+//g' '$CMD'"
 [ "$(systemctl get-default)" != multi-user.target ] && act "systemctl set-default multi-user.target"
 systemctl is-enabled lightdm >/dev/null 2>&1 && act "systemctl disable lightdm"
-for f in $(grep -rliE "fb1|fbdev|ads7846|calibration" /etc/X11/xorg.conf.d /usr/share/X11/xorg.conf.d 2>/dev/null); do act "mv '$f' '$f.flipos-bak'"; done
+for f in $(grep -rliE --exclude="*.flipos-bak*" --exclude="90-flipos-*" "fb1|fbdev|ads7846|calibration" /etc/X11/xorg.conf.d /usr/share/X11/xorg.conf.d 2>/dev/null); do act "mv '$f' '$f.flipos-bak'"; done
 systemctl list-unit-files 2>/dev/null | grep -qi fbcp && act "systemctl disable --now fbcp"
 for f in /etc/rc.local /home/*/.bash_profile /home/*/.profile /home/*/.xinitrc /root/.bash_profile; do
-  [ -f "$f" ] && grep -qE "startx|fbcp" "$f" && act "bak '$f'; sed -i -E '/startx|fbcp/s/^/# /' '$f'"
+  [ -f "$f" ] && grep -qE "^[^#]*(startx|fbcp)" "$f" && act "bak '$f'; sed -i -E '/^[^#]*(startx|fbcp)/s/^/# /' '$f'"
 done
 if [ $APPLY = 1 ]; then echo; echo "Done. Reboot now:  sudo reboot"; else echo; echo "(report only - nothing changed. Run again with --apply to make the fixes above)"; fi

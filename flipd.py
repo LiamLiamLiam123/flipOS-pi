@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
+VERSION = '2026-12-06e'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -30,7 +31,7 @@ def watts():  # estimated from the Pi 5 PMIC rails
 def status():
     mem = dict(re.findall(r'(\w+):\s+(\d+)', rd('/proc/meminfo')))
     used = 100 - 100 * int(mem.get('MemAvailable', 1)) / max(1, int(mem.get('MemTotal', 1)))
-    return dict(host=os.uname().nodename, ip=sh(['hostname', '-I']).split(' ')[0],
+    return dict(version=VERSION, host=os.uname().nodename, ip=sh(['hostname', '-I']).split(' ')[0],
                 temp=int(rd('/sys/class/thermal/thermal_zone0/temp', '0')) / 1000,
                 load=os.getloadavg()[0], mem=round(used), watts=watts(),
                 disk=round(100 * shutil.disk_usage('/').used / shutil.disk_usage('/').total), up=int(float(rd('/proc/uptime', '0').split()[0])),
@@ -128,9 +129,9 @@ HDMI_MODE = '/etc/flipos/hdmi.mode'   # desktop | kodi | off
 def hdmi_connected():
     return any(rd(p) == 'connected' for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'))
 
-hdmi_lock = threading.Lock()
-def hdmi_apply():
-    with hdmi_lock: _hdmi_apply()
+hdmi_lock = threading.Lock(); hdmi_force = threading.Event()
+def hdmi_apply(force=False):
+    with hdmi_lock: _hdmi_apply(force)
 
 def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
     for conn, dev in (('HDMI-A-1', '/dev/cec0'), ('HDMI-A-2', '/dev/cec1')):
@@ -145,44 +146,47 @@ def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV agai
     cec('on 0'); cec('as')
 
 HDMI_SETTLE = 3
-UP = {'lightdm': 'labwc|wayfire|openbox|lxsession|pcmanfm|wf-panel-pi|lxpanel|Xorg|Xwayland|sway|mutter|xfce4-session', 'flipos-kodi': 'kodi'}
-def hdmi_up(unit):  # is the picture really there (a desktop/Kodi process of the 'flip' user), not just a running service?
-    p = sh(['pgrep', '-u', 'flip', UP[unit]]).split()
+UP = {'lightdm': 'wf-panel-pi|pcmanfm|lxpanel|xfce4-panel|plasmashell|gnome-shell|cinnamon|mate-panel', 'flipos-kodi': 'kodi'}   # desktop shell / Kodi (not the login greeter)
+def hdmi_up(unit):  # is the picture really there, not just a running service? (any user - the desktop may run as your own account)
+    p = sh(['pgrep', UP[unit]]).split()
     return bool(p) and p[0].isdigit()
 
-def _hdmi_apply():
+def _hdmi_apply(force=False):
     mode = rd(HDMI_MODE, 'desktop')
     want = None if (not hdmi_connected() or mode == 'off') else ('flipos-kodi' if mode == 'kodi' else 'lightdm')
     act = lambda u: sh(['systemctl', 'is-active', u])
-    if want and act(want) == 'active' and hdmi_up(want) and all(act(u) == 'inactive' for u in ('flipos-kodi', 'lightdm') if u != want): return
+    on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
+    if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return   # already showing exactly this: never touch a working screen
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
         time.sleep(.5)
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
-    for _ in range(3):                                                               # 3. start the one you picked, and check it came up
+    for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         if not want: return
         sh(['systemctl', 'reset-failed', want]); sh(['systemctl', 'start', want], 40)
-        for _ in range(24):
+        for _ in range(40):                                                          # up to ~20 s for the picture to appear
             time.sleep(.5)
             if act(want) == 'active' and hdmi_up(want):
                 threading.Timer(2, tv_wake).start(); return                          # wake the TV and select this input
-        sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)                 # did not come up: stop, settle, try again
+        if attempt == 0: sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)   # did not come up: one more try; the last attempt is left running
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
     sh(['systemctl', 'is-system-running', '--wait'], 90)   # at boot: let the system finish starting first
-    last = None
+    last = None; off = 0
     while True:
-        cur = (hdmi_connected(), rd(HDMI_MODE, 'desktop'))
-        if cur != last: last = cur; hdmi_apply()
-        time.sleep(2)
+        c = hdmi_connected(); off = 0 if c else off + 1
+        cur = (c or off < 3, rd(HDMI_MODE, 'desktop'))      # "unplugged" only after 3 polls (~6 s) without a monitor
+        force = hdmi_force.is_set(); hdmi_force.clear()
+        if force or cur != last: last = cur; hdmi_apply(force)
+        hdmi_force.wait(2)
 
 def hdmi(d):
     m = d.get('mode')
     if m not in ('desktop', 'kodi', 'off'): return 'bad mode'
     try: open(HDMI_MODE, 'w').write(m)
     except OSError as e: return f'cannot save: {e}'
-    threading.Thread(target=hdmi_apply, daemon=True).start()   # always apply now, even if the mode is unchanged (e.g. Kodi was closed)
+    hdmi_force.set()   # the watcher switches right away (even if the mode is unchanged, e.g. Kodi was closed) - one request = one switch
     return f'HDMI mode: {m}' + ('' if hdmi_connected() else ' (no monitor plugged in yet)')
 
 def desktop(d): return hdmi({'mode': 'desktop' if d.get('action') == 'start' else 'off'})
@@ -338,4 +342,4 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     if os.path.exists(HDMI_MODE): threading.Thread(target=hdmi_watch, daemon=True).start()
-    print(f'flipd on :{PORT}'); ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
+    print(f'flipd {VERSION} on :{PORT}', flush=True); ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()

@@ -2,6 +2,7 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
+VERSION = '2026-12-06e'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
@@ -320,7 +321,7 @@ class UI:
             s.cal_pts.append(raw)
             if len(s.cal_pts) == 3: s.finish_cal()
             return
-        x, y = s.map(raw); s.tap_xy(x // S, y // S)
+        x, y = s.map(raw); print(f'tap raw={raw} -> screen=({x},{y})', flush=True); s.tap_xy(x // S, y // S)
     def tap_xy(s, x, y):  # logical coordinates
         if s.cal_pts is not None: return s.skip_cal()
         if s.sleeping: s.sleeping = False; return
