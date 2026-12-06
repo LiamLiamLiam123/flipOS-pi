@@ -1,49 +1,159 @@
 # FlipOS for Raspberry Pi 5
 
-A Flipper One–style multi-tool UI (modelled on FlipCTL: 256×144 LCD look, 4 adaptive soft keys + D-pad) and
-control daemon for a Pi 5. Shows on HDMI (kiosk) and in any browser on your network.
+An unofficial, Flipper One–inspired multi-tool OS layer for the Raspberry Pi 5. A small SPI touch screen on the GPIO header runs a
+Flipper One–style UI (orange backlight, black pixel text, five soft keys); plug in HDMI and a full desktop or Kodi appears on the monitor.
 
-## How it works
-- **Main UI = the SPI screen on the GPIO header** (`flipdisplay.py`: ST7789 or ILI9341, GPIO buttons as D-pad + soft keys).
-- **Plug in HDMI → Kodi or the desktop appears** (pick which in *HDMI / Media* on the device; default desktop). Unplug → it stops.
-- **Web page = the same screen as the device** (`http://flipos.local:8080/?token=...`): it shows the live Flipper One-style screen with ESC / VIEW / POWER / EDIT / RUN keys, D-pad, back and apps buttons. Click the screen or press keys; in text prompts you can type on your keyboard.
-- Look: orange backlight with black pixel text, status bar, 5 soft keys (Esc, View, Power, Edit, Run) and a power menu like Flipper One. Optional pixel font: set `font_file` / `font_size` in `/etc/flipos/display.json` (Flipper One uses Born2bSportyV2).
+> **Status: early.** Written and tested in simulation; the pieces that depend on hardware (screen driver, router access-point mode, SDR audio, CEC) need
+> testing on your Pi. See [Troubleshooting](#troubleshooting). Not affiliated with Flipper Devices.
 
-## Install (on Raspberry Pi OS 64-bit)
-1. `sudo ./install.sh` (Plex is included; `PLEX=0` skips it), edit `/etc/flipos/display.json` (screen driver/size, pins) and `sudo reboot`.
-2. Wire the screen to SPI0 + the pins in `display.json` (defaults: DC 25, RST 27, BL 18; buttons to GND on GPIO 5/6/16/24 = up/down/left/right, 26 run, 20 esc, 21 edit, 19 view).
-3. Text prompts on the device show an on-screen keyboard: D-pad moves, Run types the key, Edit = delete, View = shift (Aa / #+= for symbols), pick OK to confirm, Esc cancels.
-- Test the screen UI with no hardware: `FLIPDISPLAY_SIM=1 python3 flipdisplay.py` (writes `/tmp/flipdisplay.png`; keys w a s d r e v q).
-- Supported panels: **3.5" 480x320 RPi LCD (ILI9486 + XPT2046 touch)** - the default preset - plus ST7789 and ILI9341 (see `display.st7789.example.json`). With touch there are no buttons: tap rows, tap the 4 soft keys at the bottom, tap the on-screen keyboard; first boot asks you to tap 3 + targets to calibrate (System > Calibrate touch to redo).
+## What you get
 
-## Apps
-| App | How it works |
+| App | What it does |
 |---|---|
-| WiFi Router | wlan0 = uplink (STA); shares to eth0 via NetworkManager, or a virtual AP `ap0` on the same radio/channel |
-| SDR Radio | `rtl_fm` → audio on the Pi (HDMI / USB sound card); the web UI streams it to the browser instead (RTL-SDR dongle on USB) |
+| Dashboard | CPU load, temperature, RAM, disk, power draw, uptime, IP |
+| WiFi Router | wlan0 is the uplink (STA); share it over Ethernet, or through a second access point on the same radio |
+| SDR Radio | RTL-SDR listener (FM, AM, SSB) with presets; audio plays on the Pi (HDMI or USB sound card) |
 | Network Multitool | ping, traceroute, DNS, whois, public IP, interfaces, routes, ARP, iperf3 |
-| Network Scanner | nmap host discovery + port/service scan |
-| Attack Sensor | passive (never transmits): ARP spoofing, port scans, SYN floods, rogue DHCP servers, new hosts. Sees broadcast traffic and traffic to/through the Pi (best in router mode) |
-| HDMI / Media | what appears when a monitor is plugged in (desktop or Kodi); Plex server; HDMI-CEC TV on/standby/active-source |
-| Fox Hunt | RSSI of an AP via `iw scan`, Geiger-style beeps that speed up as you get closer |
-| Power Meter | estimated watts from the Pi 5 PMIC (`vcgencmd pmic_read_adc`), temp, load |
+| Network Scanner | nmap host discovery and port/service scans |
+| Attack Sensor | passive (never transmits): ARP spoofing, port scans, SYN floods, rogue DHCP, new hosts |
+| HDMI / Media | what appears when a monitor is plugged in (desktop or Kodi), Plex server, HDMI-CEC TV on/standby/active source |
+| Fox Hunt | find a WiFi access point by signal strength |
+| Power Meter | estimated watts from the Pi 5 PMIC, temperature, load |
 
-## Differences from the real Flipper One (hardware limits)
-- **No RP2350 co-processor / boot menu** – the GPIO screen UI only runs once Linux has booted.
-- **Pi 5 USB-C is power-only**: no DisplayPort Alt Mode and no USB-gadget "one cable" mode. Desktop uses micro-HDMI + USB-A.
-- **HDMI tops out at 4Kp60** (not 4K120).
-- **Built-in WiFi has no monitor mode/injection.** Fox Hunt works with scan RSSI; for monitor mode add a MediaTek MT7921U USB adapter (what Flipper One uses).
-- Pi OS has vendor kernel/blobs – not the mainline/no-blob setup of Flipper One.
+The same screen is also served as a **web page** (`http://flipos.local:8080`) with on-screen keys, a D-pad and keyboard support.
+
+## Hardware
+
+- Raspberry Pi 5, microSD card or NVMe drive, official 27 W power supply
+- **3.5" 480×320 "RPi Display" SPI screen with XPT2046 touch** (ILI9486-type, the goodtft/Waveshare style) — the tested panel.
+  ST7789 / ILI9341 SPI panels also work in raw-SPI mode (`display.st7789.example.json`)
+- Optional: RTL-SDR dongle, USB WiFi adapter (e.g. MT7921U) for monitor-mode work, HDMI monitor or TV, USB keyboard/mouse
+
+## Differences from the real Flipper One
+
+- No RP2350 co-processor or boot menu: the UI starts once Linux has booted.
+- The Pi 5's USB-C port is power only: no DisplayPort Alt Mode, no one-cable USB gadget mode. The desktop uses micro-HDMI plus USB-A.
+- HDMI tops out at 4Kp60 (not 4K120).
+- The built-in WiFi has no monitor mode or injection. Fox Hunt uses scan signal strength; add a USB adapter for monitor mode.
+- Raspberry Pi OS uses the vendor kernel; this is not the mainline/no-blob setup of Flipper One.
+
+## Install
+
+### 1. Flash Raspberry Pi OS
+1. Install [Raspberry Pi Imager](https://www.raspberrypi.com/software/). Choose **Raspberry Pi 5** and **Raspberry Pi OS (64-bit)** (the version with desktop).
+2. Click **Edit settings**: set a username and password (this is your login — FlipOS never sets or knows it), your WiFi, and turn on **SSH**.
+3. Boot the Pi with a monitor and keyboard attached, then update:
+   ```
+   sudo apt update && sudo apt full-upgrade -y && sudo reboot
+   ```
+
+### 2. Install the screen driver
+The kernel driver turns the screen into a framebuffer (`/dev/fb1`) and handles the panel setup and touch chip. This guide uses
+[goodtft/LCD-show](https://github.com/goodtft/LCD-show):
+```
+sudo apt install -y git
+git clone https://github.com/goodtft/LCD-show.git
+chmod -R 755 LCD-show
+cd LCD-show
+sudo ./LCD35-show          # add a rotation if needed, e.g. sudo ./LCD35-show 180
+```
+The Pi reboots and the screen shows the desktop. That is expected for now — the next steps move the desktop to HDMI.
+(LCD-show is third-party and written for older Raspberry Pi OS releases. If it fails on your release, see Troubleshooting.)
+
+### 3. Install FlipOS
+```
+git clone https://github.com/<your-account>/flipos-pi5.git      # or copy and unzip flipos-pi5.zip
+cd flipos-pi5
+sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex
+```
+This installs the required packages (network tools, nmap, SDR tools, Kodi, cage, Xwayland, CEC tools, Python libraries), adds Plex,
+creates the `flip` helper account, writes `/etc/flipos/*`, and starts the `flipos-daemon` and `flipos-display` services.
+Re-running it is safe: your settings are kept and the services restart, so it is also how you update.
+
+### 4. Move the desktop off the small screen
+LCD-show puts the desktop and console on the small screen. Check what it changed, then undo it (every change keeps a `.flipos-bak` copy):
+```
+sudo flipos-lcdshow-cleanup            # report only
+sudo flipos-lcdshow-cleanup --apply
+sudo reboot
+```
+
+### 5. First boot
+- The small screen shows the FlipOS menu (a few seconds after boot).
+- If it asks you to **calibrate touch**, tap the three + targets on the screen (any key press or web click skips it; redo it later from *System → Calibrate touch*).
+- **Plug in HDMI**: the desktop (default) or Kodi appears on the monitor. Change this in *HDMI / Media → On plug-in: Desktop / Kodi / HDMI output off*.
+- **Web page** from another device: `http://flipos.local:8080/?token=<token>` where the token is the output of `sudo cat /etc/flipos/token`
+  (on the Pi itself no token is needed). The page remembers the token.
+
+## Using the apps
+
+- **Touch:** tap a row to open it; tap the five labels at the bottom (Esc, View, Power, Edit, Run); tap the title to go home; tap the power icon (top right) for the power menu.
+  Text prompts show an on-screen keyboard. On the web page you can type with a real keyboard.
+- **WiFi Router:** leave *Uplink SSID* empty to use the WiFi the Pi is already on. Choose *Downstream*: `eth0 LAN` or `WiFi AP` (needs an AP password of 8+ characters). Press Run on *Router* to start/stop.
+- **SDR Radio:** plug in an RTL-SDR with an antenna; left/right edges of the frequency and mode rows tune, Run plays. Audio goes to the Pi's default output.
+- **Attack Sensor:** Run on *Sensor* to start. It sees broadcast traffic and traffic to or through the Pi, so it is most useful while the Pi is acting as your router.
+- **Kodi:** FlipOS ends Kodi directly when switching (a normal quit makes Kodi tell the TV to power off over CEC). Kodi keeps its CEC remote control. After every switch FlipOS sends the TV a "power on / active source" command.
+- **Plex:** installed but not started at boot; *HDMI / Media → Start Plex server*, then browse to `http://flipos.local:32400/web`.
+
+## Files and configuration
+
+| Path | Purpose |
+|---|---|
+| `/etc/flipos/display.json` | screen driver, size, rotation, pins, touch, optional font (`font_file`, `font_size`), framebuffer (`"fb": "auto"`, `"off"` forces raw SPI) |
+| `/etc/flipos/hdmi.mode` | `desktop`, `kodi` or `off` — what HDMI shows when plugged in |
+| `/etc/flipos/token` | web page access token |
+| `/etc/flipos/ui.json` | saved app settings (router, SDR) |
+| `/etc/flipos/touch.json` / `touch.skipped` | touch calibration / "do not ask again" flag |
+
+Change a setting, then `sudo systemctl restart flipos-display`.
+
+## Troubleshooting
+
+Run `sudo flipos-doctor` for a health report (it briefly switches HDMI to Kodi and back). Useful logs:
+```
+journalctl -u flipos-display -n 40 --no-pager     # screen UI
+journalctl -u flipos-daemon  -n 40 --no-pager     # control daemon
+journalctl -u flipos-kodi    -n 40 --no-pager     # Kodi on HDMI
+```
+
+| Problem | Fix |
+|---|---|
+| Small screen shows the desktop, or the desktop/web page is cut off | LCD-show's setup is still active: run `sudo flipos-lcdshow-cleanup --apply` and reboot. The web page has a compact layout that fits 480×320 |
+| Small screen blank | `ls /dev/fb*` should list `fb1`; run `sudo flipos-lcdshow-cleanup` and check the service log. Without a kernel framebuffer FlipOS drives the panel over raw SPI (needs SPI on: `ls /dev/spidev0.*`) |
+| Touch lands in the wrong place | *System → Calibrate touch* |
+| Stuck on the calibration screen | press any key, click the web page, or wait a minute |
+| Web page says it can't reach the Pi | open it with `?token=…` (`sudo cat /etc/flipos/token`) |
+| Kodi does not start | `sudo apt install -y kodi cage xwayland`, then pick Kodi in *HDMI / Media* |
+| TV turns off when leaving Kodi | In Kodi: Settings → System → Input → Peripherals → CEC Adapter → set "power off devices when stopping Kodi" to not power off |
+| Plex install fails | the package source is `https://repo.plex.tv/deb/` (see `install.sh`) |
+| Router start shows `key-mgmt: property is missing` | the uplink network needs a password, or leave *Uplink SSID* empty if the Pi is already connected |
+| Wrong password | the Pi login is the username/password you set in Raspberry Pi Imager (`flipper` in the examples). The `flip` helper account has no password unless you set one: `sudo passwd flip` |
+
+## Build a flashable image (optional, untested)
+`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipos-pi5.img.xz` for Imager → *Use custom*.
+Login `flip` / `flipos` (change it). The image does **not** include the third-party screen driver; run LCD-show after first boot, then `sudo flipos-lcdshow-cleanup --apply`.
+
+## Repository layout
+```
+install.sh                    installer (also used by build-img.sh)
+flipd.py                      control daemon: apps' backend, HDMI hot-plug, sensor, web relay
+flipdisplay.py                the UI: Flipper One-style screen for the SPI display + touch, also served as frames to the web page
+ui/index.html                 web page (device frame, keys, live screen)
+display.example.json          3.5" 480x320 ILI9486 + touch preset
+display.st7789.example.json   raw SPI ST7789 preset
+flipos-doctor.sh              health report
+flipos-lcdshow-cleanup.sh     undo LCD-show's desktop-on-small-screen setup
+build-img.sh, .github/        image builder and CI workflow
+```
 
 ## Security
-API requires a token from anywhere except localhost (`/etc/flipos/token`); inputs are validated and no shell is used.
-Only scan/hunt networks and devices you own or have permission to test.
+The API needs a token from anywhere except localhost, validates inputs and never uses a shell. Only scan or test networks and devices you own or have permission to test.
 
-## Not tested on hardware
-Written and syntax-checked without a Pi. Most likely to need tweaks: Kodi/cage package names, AP+STA concurrency on `ap0`.
+## Uninstall
+```
+sudo systemctl disable --now flipos-daemon flipos-display flipos-kodi
+sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/local/bin/flipos-*
+```
 
-## Build a flashable .img
-- **Linux/VM:** `sudo ./build-img.sh` → `flipos-pi5.img.xz` (Plex is included; `PLEX=0` skips it).
-- **No Linux:** push this folder to a GitHub repo → Actions → "Build FlipOS image" → Run workflow → download the artifact.
-- Flash with Raspberry Pi Imager → *Use custom*. Login: user `flip`, password `flipos` (**change it with `passwd`**). SSH is off by default; turn it on in Imager's settings or create an empty `ssh` file on the boot partition.
-- Untested end-to-end: first-boot behaviour of the custom user and the desktop package names may need tweaks.
+## Credits and license
+Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs. Choose and add a license before publishing.
