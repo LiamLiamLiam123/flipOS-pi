@@ -103,17 +103,17 @@ sudo bash flipos-diag.sh | head -5     # first lines show the installed version;
 
 ## Using it
 
-| Action | Touch (like the ESP32 Marauder) | USB keyboard | Web page |
-|---|---|---|---|
-| Move up / down | tap the **top** / **bottom** third of the screen | ↑ / ↓ | ▲ ▼ buttons, arrow keys |
-| Select | tap the **middle** third | Enter | OK button, Enter |
-| Esc, View, Edit, Run | tap the labels in the bottom bar | Esc, V, E, R | ESC, VIEW, EDIT, RUN buttons |
-| Power menu | the ⏻ slot in the bottom bar, or the icon at the top right | Tab | ⏻ button |
-| Home | tap the title (top left) | Home | APPS button |
-| Type text | tap the on-screen keyboard keys | type | type |
+| Action | Touch (like the ESP32 Marauder) | Web page |
+|---|---|---|
+| Move up / down | tap the **top** / **bottom** third of the screen | ▲ ▼ buttons, arrow keys |
+| Select | tap the **middle** third | OK button, Enter |
+| Esc, View, Edit, Run | tap the labels in the bottom bar | ESC, VIEW, EDIT, RUN buttons |
+| Power menu | the ⏻ slot in the bottom bar, or the icon at the top right | ⏻ button |
+| Home | tap the title (top left) | APPS button |
+| Type text | tap the on-screen keyboard keys | type on your computer's keyboard |
 
 - On the SDR frequency and mode rows, the left / right third of the middle zone lowers / raises the value; the centre still selects.
-- **USB keyboard:** works while nothing is showing on HDMI. **While the desktop or Kodi is on HDMI, the keyboard belongs to it only**; use touch or the web page for FlipOS then.
+- **A USB keyboard plugged into the Pi goes to the desktop / Kodi on HDMI only.** The small screen ignores it (touch and the web page control FlipOS). If you have no touch screen, set `"usb_keyboard": true` in `/etc/flipos/display.json` to control FlipOS with a keyboard (arrows, Enter, Esc, Tab = power menu, Home = menu); it is still ignored while the desktop or Kodi is showing.
 - **WiFi Router:** leave *Uplink SSID* empty to use the WiFi the Pi is already on. Choose *Downstream*: `eth0 LAN` or `WiFi AP` (needs an AP password of 8+ characters). Press Run on *Router* to start/stop.
 - **SDR Radio:** plug in an RTL-SDR with an antenna; Run plays. Audio goes to the Pi's default output.
 - **Attack Sensor:** Run on *Sensor* to start. It sees broadcast traffic and traffic to or through the Pi, so it is most useful while the Pi is acting as your router.
