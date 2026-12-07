@@ -3,8 +3,9 @@
 An unofficial, Flipper One–inspired multi-tool OS layer for the Raspberry Pi 5. A small SPI touch screen on the GPIO header runs a
 Flipper One–style UI (orange backlight, black pixel text, five soft keys); plug in HDMI and a full desktop or Kodi appears on the monitor.
 
-> **Status: early.** Written and tested in simulation; the pieces that depend on hardware (screen driver, router access-point mode, SDR audio, CEC) need
-> testing on your Pi. See [Troubleshooting](#troubleshooting). Not affiliated with Flipper Devices.
+> **Status: early.** Written and tested in simulation, then debugged on a Pi 5 (Raspberry Pi OS Trixie, 3.5" ILI9486 touch screen).
+> The pieces that depend on hardware (router access-point mode, SDR audio, CEC) still need testing on your Pi.
+> See [Troubleshooting](#troubleshooting). Not affiliated with Flipper Devices.
 
 ## What you get
 
@@ -37,10 +38,16 @@ The same screen is also served as a **web page** (`http://flipos.local:8080`) wi
 - The built-in WiFi has no monitor mode or injection. Fox Hunt uses scan signal strength; add a USB adapter for monitor mode.
 - Raspberry Pi OS uses the vendor kernel; this is not the mainline/no-blob setup of Flipper One.
 
+## How it fits together
+
+- **Small screen = FlipOS.** `flipdisplay.py` draws the Flipper One–style UI straight into the screen's framebuffer (`/dev/fb1`, made by the kernel driver) and reads touch from the kernel touch device. Without a framebuffer it drives the panel over raw SPI.
+- **HDMI = desktop or Kodi.** `flipd.py` watches the HDMI connector. With a monitor connected it brings up the desktop (default) or Kodi, switches between them off-first-then-on, and leaves a working screen alone. The desktop runs as your own login.
+- **Web page = the same screen.** The page shows the live frames from `flipdisplay.py` and sends your clicks and keys back.
+
 ## Install
 
 ### 1. Flash Raspberry Pi OS
-1. Install [Raspberry Pi Imager](https://www.raspberrypi.com/software/). Choose **Raspberry Pi 5** and **Raspberry Pi OS (64-bit)** (the version with desktop).
+1. Install [Raspberry Pi Imager](https://www.raspberrypi.com/software/). Choose **Raspberry Pi 5** and **Raspberry Pi OS (64-bit)** (the version with desktop; developed on Trixie).
 2. Click **Edit settings**: set a username and password (this is your login — FlipOS never sets or knows it), your WiFi, and turn on **SSH**.
 3. Boot the Pi with a monitor and keyboard attached, then update:
    ```
@@ -58,17 +65,19 @@ cd LCD-show
 sudo ./LCD35-show          # add a rotation if needed, e.g. sudo ./LCD35-show 180
 ```
 The Pi reboots and the screen shows the desktop. That is expected for now — the next steps move the desktop to HDMI.
+Check it worked: `ls /dev/fb*` lists `fb0` (HDMI) and `fb1`, and `cat /sys/class/graphics/fb1/name` prints `fb_ili9486`.
 (LCD-show is third-party and written for older Raspberry Pi OS releases. If it fails on your release, see Troubleshooting.)
 
 ### 3. Install FlipOS
 ```
-git clone https://github.com/LiamLiamLiam123/flipOS-pi.git      # or copy and unzip flipOS-pi.zip
+git clone https://github.com/LiamLiamLiam123/flipOS-pi.git      # or copy and unzip the release zip
 cd flipOS-pi
 sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex
 ```
 This installs the required packages (network tools, nmap, SDR tools, Kodi, cage, Xwayland, CEC tools, Python libraries), adds Plex,
-creates the `flip` helper account, writes `/etc/flipos/*`, and starts the `flipos-daemon` and `flipos-display` services.
-Re-running it is safe: your settings are kept and the services restart, so it is also how you update.
+creates the `flip` helper account (runs Kodi; the desktop runs as your own login), writes `/etc/flipos/*`, tells the desktop to ignore the small screen's touch,
+and starts the `flipos-daemon` and `flipos-display` services. Packages that this Raspberry Pi OS release does not have are skipped with a message.
+Re-running it is safe: your settings are kept and the services restart, so it is also how you **update**.
 
 ### 4. Move the desktop off the small screen
 LCD-show puts the desktop and console on the small screen. Check what it changed, then undo it (every change keeps a `.flipos-bak` copy):
@@ -80,18 +89,33 @@ sudo reboot
 
 ### 5. First boot
 - The small screen shows the FlipOS menu (a few seconds after boot).
-- If it asks you to **calibrate touch**, tap the three + targets on the screen (any key press or web click skips it; redo it later from *System → Calibrate touch*).
-- **Plug in HDMI**: the desktop (default) or Kodi appears on the monitor. Change this in *HDMI / Media → On plug-in: Desktop / Kodi / HDMI output off*.
+- If it asks you to **calibrate touch**, tap the three + targets on the screen (any key press or web click skips it until the next start; redo it later from *System → Calibrate touch*).
+- **HDMI**: with a monitor connected, the desktop (default) or Kodi comes up on its own at boot, or a few seconds after you plug it in. Change this in *HDMI / Media → On plug-in: Desktop / Kodi / HDMI output off*.
 - **Web page** from another device: `http://flipos.local:8080/?token=<token>` where the token is the output of `sudo cat /etc/flipos/token`
   (on the Pi itself no token is needed). The page remembers the token.
 
-## Using the apps
+### Updating
+```
+cd ~/flipOS-pi && git pull
+sudo ./install.sh
+sudo bash flipos-diag.sh | head -5     # first lines show the installed version; it must match the newest one
+```
 
-- **USB keyboard on the device:** arrows move, Enter runs, Esc goes back, Tab opens the power menu, Home goes to the menu, and you can type in prompts.
-- **Touch:** tap a row to open it; tap the five labels at the bottom (Esc, View, Power, Edit, Run); tap the title to go home; tap the power icon (top right) for the power menu.
-  Text prompts show an on-screen keyboard. On the web page you can type with a real keyboard.
+## Using it
+
+| Action | Touch (like the ESP32 Marauder) | USB keyboard | Web page |
+|---|---|---|---|
+| Move up / down | tap the **top** / **bottom** third of the screen | ↑ / ↓ | ▲ ▼ buttons, arrow keys |
+| Select | tap the **middle** third | Enter | OK button, Enter |
+| Esc, View, Edit, Run | tap the labels in the bottom bar | Esc, V, E, R | ESC, VIEW, EDIT, RUN buttons |
+| Power menu | the ⏻ slot in the bottom bar, or the icon at the top right | Tab | ⏻ button |
+| Home | tap the title (top left) | Home | APPS button |
+| Type text | tap the on-screen keyboard keys | type | type |
+
+- On the SDR frequency and mode rows, the left / right third of the middle zone lowers / raises the value; the centre still selects.
+- **USB keyboard:** works while nothing is showing on HDMI. **While the desktop or Kodi is on HDMI, the keyboard belongs to it only**; use touch or the web page for FlipOS then.
 - **WiFi Router:** leave *Uplink SSID* empty to use the WiFi the Pi is already on. Choose *Downstream*: `eth0 LAN` or `WiFi AP` (needs an AP password of 8+ characters). Press Run on *Router* to start/stop.
-- **SDR Radio:** plug in an RTL-SDR with an antenna; left/right edges of the frequency and mode rows tune, Run plays. Audio goes to the Pi's default output.
+- **SDR Radio:** plug in an RTL-SDR with an antenna; Run plays. Audio goes to the Pi's default output.
 - **Attack Sensor:** Run on *Sensor* to start. It sees broadcast traffic and traffic to or through the Pi, so it is most useful while the Pi is acting as your router.
 - **Kodi:** FlipOS ends Kodi directly when switching (a normal quit makes Kodi tell the TV to power off over CEC). Kodi keeps its CEC remote control. After every switch FlipOS sends the TV a "power on / active source" command.
 - **Plex:** installed but not started at boot; *HDMI / Media → Start Plex server*, then browse to `http://flipos.local:32400/web`.
@@ -110,21 +134,23 @@ Change a setting, then `sudo systemctl restart flipos-display`.
 
 ## Troubleshooting
 
-Run `sudo flipos-doctor` for a health report (it briefly switches HDMI to Kodi and back). Useful logs:
+Run `sudo flipos-diag` for a one-paste screen / HDMI / touch report (saved to `~/flipos-diag.txt`; its first lines show the installed version),
+or `sudo flipos-doctor` for a Kodi/web health check. Useful logs:
 ```
-journalctl -u flipos-display -n 40 --no-pager     # screen UI
-journalctl -u flipos-daemon  -n 40 --no-pager     # control daemon
+journalctl -u flipos-display -n 40 --no-pager     # screen UI (add -f and tap the screen to see each tap)
+journalctl -u flipos-daemon  -n 40 --no-pager     # control daemon, HDMI switching
 journalctl -u flipos-kodi    -n 40 --no-pager     # Kodi on HDMI
+journalctl -u lightdm        -n 40 --no-pager     # desktop login
 ```
 
 | Problem | Fix |
 |---|---|
 | Small screen shows the desktop, or the desktop/web page is cut off | LCD-show's setup is still active: run `sudo flipos-lcdshow-cleanup --apply` and reboot. The web page has a compact layout that fits 480×320 |
-| Small screen blank | `ls /dev/fb*` should list `fb1`; run `sudo flipos-lcdshow-cleanup` and check the service log. Without a kernel framebuffer FlipOS drives the panel over raw SPI (needs SPI on: `ls /dev/spidev0.*`) |
-| Touch lands in the wrong place | *System → Calibrate touch* |
+| Small screen blank | `ls /dev/fb*` should list `fb1`; run `sudo flipos-lcdshow-cleanup` and check `journalctl -u flipos-display`. Without a kernel framebuffer FlipOS drives the panel over raw SPI (needs SPI on: `ls /dev/spidev0.*`) |
+| Touch does nothing or lands in the wrong place | calibrate on the real screen (*System → Calibrate touch*). `journalctl -u flipos-display -f`, then tap: each tap prints `tap raw=… -> screen=…`. No lines = the touch device is not being read |
 | Stuck on the calibration screen | tap the three + targets on the real screen, or press any key / click the web page to skip for now (it asks again next start) |
 | No HDMI output | LCD-show can remove the Pi 5's HDMI graphics driver line: run `sudo flipos-lcdshow-cleanup` (report), then `--apply`, and reboot. Check `journalctl -u lightdm -n 40 --no-pager` |
-| Touch does nothing | calibrate on the real screen (the first-start screen, or *System → Calibrate touch*). A USB keyboard also works on the device: arrows, Enter, Esc, Backspace, Tab = power menu |
+| Desktop keeps restarting | an old copy of FlipOS is installed — update (see above) and check the version in `sudo bash flipos-diag.sh`. FlipOS never restarts a desktop that is already showing |
 | Web page says it can't reach the Pi | open it with `?token=…` (`sudo cat /etc/flipos/token`) |
 | Kodi does not start | `sudo apt install -y kodi cage xwayland`, then pick Kodi in *HDMI / Media* |
 | TV turns off when leaving Kodi | In Kodi: Settings → System → Input → Peripherals → CEC Adapter → set "power off devices when stopping Kodi" to not power off |
@@ -133,18 +159,19 @@ journalctl -u flipos-kodi    -n 40 --no-pager     # Kodi on HDMI
 | Wrong password | the Pi login is the username/password you set in Raspberry Pi Imager (`flipper` in the examples). The `flip` helper account has no password unless you set one: `sudo passwd flip` |
 
 ## Build a flashable image (optional, untested)
-`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipOS-pi.img.xz` for Imager → *Use custom*.
+`sudo ./build-img.sh` (Debian/Ubuntu, ~15 GB free) or run the **Build FlipOS image** GitHub Action. Result: `flipos-pi5.img.xz` for Imager → *Use custom*.
 Login `flip` / `flipos` (change it). The image does **not** include the third-party screen driver; run LCD-show after first boot, then `sudo flipos-lcdshow-cleanup --apply`.
 
 ## Repository layout
 ```
-install.sh                    installer (also used by build-img.sh)
+install.sh                    installer (also used by build-img.sh); re-run it to update
 flipd.py                      control daemon: apps' backend, HDMI hot-plug, sensor, web relay
 flipdisplay.py                the UI: Flipper One-style screen for the SPI display + touch, also served as frames to the web page
 ui/index.html                 web page (device frame, keys, live screen)
 display.example.json          3.5" 480x320 ILI9486 + touch preset
 display.st7789.example.json   raw SPI ST7789 preset
-flipos-doctor.sh              health report
+flipos-diag.sh                one-paste report for screen / HDMI / touch problems
+flipos-doctor.sh              Kodi / web health check
 flipos-lcdshow-cleanup.sh     undo LCD-show's desktop-on-small-screen setup
 build-img.sh, .github/        image builder and CI workflow
 ```
@@ -155,7 +182,7 @@ The API needs a token from anywhere except localhost, validates inputs and never
 ## Uninstall
 ```
 sudo systemctl disable --now flipos-daemon flipos-display flipos-kodi
-sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/local/bin/flipos-*
+sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/local/bin/flipos-* /etc/X11/xorg.conf.d/90-flipos-ignore-touch.conf
 ```
 
 ## Credits and license
