@@ -186,4 +186,4 @@ sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/lo
 ```
 
 ## Credits and license
-Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs.
+Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs. Add a license file before sharing widely.

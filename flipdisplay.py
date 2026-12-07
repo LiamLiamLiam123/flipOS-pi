@@ -2,14 +2,14 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
-VERSION = '2026-12-06f'
+VERSION = '2026-12-06g'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 C = dict(driver='ili9486', width=480, height=320, rotation=90, spi_bus=0, spi_dev=0, speed=16000000, dc=24, rst=25, bl=None,
-         xoff=0, yoff=0, invert=None, bgr=False, buttons={}, touch=dict(bus=0, dev=1, irq=17), ui_port=8081, font_file=None, font_size=None, fb='auto')
+         xoff=0, yoff=0, invert=None, bgr=False, buttons={}, touch=dict(bus=0, dev=1, irq=17), ui_port=8081, font_file=None, font_size=None, fb='auto', usb_keyboard=False)
 try: C.update(json.load(open('/etc/flipos/display.json')))
 except (OSError, ValueError): pass
 SIM = bool(os.environ.get('FLIPDISPLAY_SIM'))
@@ -587,8 +587,9 @@ def main():
                 else: [ui.q.put(keys[ch]) for ch in line.strip() if ch in keys]
         threading.Thread(target=feed, daemon=True).start()
     else:
-        try: EvKeys(ui.q, ui).start()
-        except Exception as e: print('keyboard input unavailable:', e)
+        if C.get('usb_keyboard'):    # off by default: a USB keyboard belongs to the desktop on HDMI, never to the small screen
+            try: EvKeys(ui.q, ui).start()
+            except Exception as e: print('keyboard input unavailable:', e)
         try:
             if TOUCH:
                 try: EvTouch(ui.q).start()
