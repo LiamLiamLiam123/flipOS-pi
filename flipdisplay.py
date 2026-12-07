@@ -2,7 +2,7 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
-VERSION = '2026-12-06e'
+VERSION = '2026-12-06f'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
@@ -185,7 +185,7 @@ def api(p, b=None):
 FS = C.get('font_size') or (10 if S == 2 else 12)
 try: F = ImageFont.truetype(C.get('font_file') or '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', FS)
 except OSError: F = ImageFont.load_default()
-RH = FS + (6 if TOUCH else 3); TB = FS + 4; BB = FS + 6; SB = 12 if TOUCH else 0; CW = F.getlength('M')
+RH = FS + (6 if TOUCH else 3); TB = FS + 4; BB = FS + 6; SB = 10 if TOUCH else 0; CW = F.getlength('M')
 SLOTS = ['esc', 'view', 'power', 'edit', 'run']      # Flipper One soft keys, left to right
 LBL = {'esc': 0, 'view': 2, 'edit': 1, 'run': 3}     # index of each key's label in Scr.k = (esc, edit, view, run)
 
@@ -312,6 +312,10 @@ class UI:
         except OSError: pass
     def skip_cal(s):  # leaves calibration for this session only; it asks again next start until it is done
         s.cal_pts = None
+    def step(s, d):  # one row up/down (viewers scroll 3 lines)
+        c = s.cur; n = len(c.rows())
+        if c.sel: c.i = max(0, min(n - 1, c.i + d))
+        else: c.o = max(0, min(max(0, n - s.V), c.o + 3 * d))
     def scroll(s, d):
         c = s.cur; n = len(c.rows())
         if c.sel: c.i = max(0, min(n - 1, c.i + d * max(1, s.V - 1)))
@@ -333,17 +337,14 @@ class UI:
         elif y >= LH - BB:
             name = SLOTS[min(4, x * 5 // LW)]
             if name == 'power' or c.k[LBL[name]]: s.press(name)
-        else:
-            up = y < (TB + LH - BB) // 2
-            if n > s.V and x >= LW - SB: s.scroll(-1 if up else 1)
-            elif c.sel:
-                i = (y - TB) // RH + c.o
-                if i < n:
-                    c.i = i
-                    if i in c.lr_rows and x < LW // 3: c.h['lr'](i, -1)
-                    elif i in c.lr_rows and x > LW * 2 // 3: c.h['lr'](i, 1)
-                    else: s.press('run')
-            else: s.scroll(-1 if up else 1)
+        else:  # ESP32 Marauder style: top third = up, middle third = select, bottom third = down
+            zone = (y - TB) * 3 // max(1, LH - BB - TB)
+            if zone == 0: s.step(-1)
+            elif zone == 2: s.step(1)
+            elif c.sel and c.i < n:
+                if c.i in c.lr_rows and x < LW // 3: c.h['lr'](c.i, -1)      # freq / mode rows: left third = lower, right third = higher
+                elif c.i in c.lr_rows and x > LW * 2 // 3: c.h['lr'](c.i, 1)
+                else: s.press('run')
     def modal_tap(s, x, y):
         m = s.modal
         if m.get('yn'): return s.modal_key('run' if x < LW // 2 else 'esc')
@@ -511,6 +512,10 @@ class UI:
         if len(rs) > V:                                                                           # scroll bar
             h = LH - TB - BB; th = max(6, h * V // len(rs)); ty0 = TB + (h - th) * c.o // max(1, len(rs) - V)
             d.line((LW - 2, TB, LW - 2, LH - BB), fill=M); d.rectangle((LW - 3, ty0, LW - 1, ty0 + th), fill=K)
+        if TOUCH:
+            pos = c.i if c.sel else c.o; more_up = pos > 0; more_dn = (pos < len(rs) - 1) if c.sel else (c.o + V < len(rs)); ax = LW - 9
+            if more_up: d.polygon([(ax, TB + 7), (ax + 6, TB + 7), (ax + 3, TB + 3)], fill=M)
+            if more_dn: d.polygon([(ax, LH - BB - 8), (ax + 6, LH - BB - 8), (ax + 3, LH - BB - 4)], fill=M)
         s.bar(d, {'esc': c.k[0], 'edit': c.k[1], 'view': c.k[2], 'run': c.k[3]})
         if s.modal:
             m = s.modal; d.rectangle((0, 0, LW, LH), fill=O)
