@@ -146,6 +146,7 @@ journalctl -u lightdm        -n 40 --no-pager     # desktop login
 | Problem | Fix |
 |---|---|
 | Small screen shows the desktop, or the desktop/web page is cut off | LCD-show's setup is still active: run `sudo flipos-lcdshow-cleanup --apply` and reboot. The web page has a compact layout that fits 480×320 |
+| A black text shell / login prompt shows on the small screen at boot | the kernel console must be bound to HDMI only: `sudo ./install.sh` adds `fbcon=map:0 logo.nologo vt.global_cursor_default=0` to `/boot/firmware/cmdline.txt` (check with `cat /boot/firmware/cmdline.txt`), then `sudo reboot` |
 | Small screen blank | `ls /dev/fb*` should list `fb1`; run `sudo flipos-lcdshow-cleanup` and check `journalctl -u flipos-display`. Without a kernel framebuffer FlipOS drives the panel over raw SPI (needs SPI on: `ls /dev/spidev0.*`) |
 | Touch does nothing or lands in the wrong place | calibrate on the real screen (*System → Calibrate touch*). `journalctl -u flipos-display -f`, then tap: each tap prints `tap raw=… -> screen=…`. No lines = the touch device is not being read |
 | Stuck on the calibration screen | tap the three + targets on the real screen, or press any key / click the web page to skip for now (it asks again next start) |

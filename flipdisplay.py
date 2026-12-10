@@ -2,7 +2,7 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
-VERSION = '2026-12-06g'
+VERSION = '2026-12-06h'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
@@ -97,9 +97,17 @@ class FbLCD:  # draws into /dev/fbN; the kernel driver does all the panel-specif
 def make_lcd():
     fb = C.get('fb', 'auto')
     if not SIM and fb != 'off':
-        path = find_fb() if fb == 'auto' else fb
+        path = None if fb == 'auto' else fb
+        if fb == 'auto':
+            for _ in range(60):          # at boot the kernel screen driver can take a few seconds to appear
+                path = find_fb()
+                if path: break
+                time.sleep(.5)
         if path:
-            try: return FbLCD(path)
+            try:
+                try: open('/sys/class/graphics/fbcon/cursor_blink', 'w').write('0')     # no blinking console cursor over the UI
+                except OSError: pass
+                return FbLCD(path)
             except Exception as e: print('framebuffer unusable, using raw SPI:', e, flush=True)
     return LCD()
 

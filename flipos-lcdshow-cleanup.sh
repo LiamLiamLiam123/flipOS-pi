@@ -21,7 +21,8 @@ echo "== touch / keyboard input devices:"; grep -iE "ads7846|touch|keyboard" /pr
 echo; echo "== fixes:"
 [ "$KMS" = 0 ] && act "bak '$CFG'; printf '\n[all]\ndtoverlay=vc4-kms-v3d\n' >> '$CFG'"
 grep -qE "^(hdmi_(force_hotplug|group|mode|cvt|drive|ignore_hotplug|safe)|display_rotate|framebuffer_(width|height)|dtoverlay=vc4-fkms-v3d)" "$CFG" && act "bak '$CFG'; sed -i -E 's/^((hdmi_(force_hotplug|group|mode|cvt|drive|ignore_hotplug|safe)|display_rotate|framebuffer_(width|height)|dtoverlay=vc4-fkms-v3d).*)\$/#\\1  # disabled by FlipOS/' '$CFG'"
-grep -q "fbcon=" "$CMD" && act "bak '$CMD'; sed -i -E 's/ ?fbcon=[^ ]+//g' '$CMD'"
+grep -qE "fbcon=(map:[1-9]|font:|rotate:)" "$CMD" && act "bak '$CMD'; sed -i -E 's/ ?fbcon=(map:[1-9][^ ]*|font:[^ ]*|rotate:[^ ]*)//g' '$CMD'"
+grep -qw -- "fbcon=map:0" "$CMD" || act "bak '$CMD'; sed -i '1s|\$| fbcon=map:0 logo.nologo vt.global_cursor_default=0|' '$CMD'"
 [ "$(systemctl get-default)" != multi-user.target ] && act "systemctl set-default multi-user.target"
 systemctl is-enabled lightdm >/dev/null 2>&1 && act "systemctl disable lightdm"
 for f in $(grep -rliE --exclude="*.flipos-bak*" --exclude="90-flipos-*" "fb1|fbdev|ads7846|calibration" /etc/X11/xorg.conf.d /usr/share/X11/xorg.conf.d 2>/dev/null); do act "mv '$f' '$f.flipos-bak'"; done

@@ -50,6 +50,15 @@ cp "$SRC/display.st7789.example.json" /etc/flipos/
 [ -f /etc/flipos/token ] || { head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/flipos/token; chmod 600 /etc/flipos/token; }
 echo flipos > /etc/hostname
 
+# >>> console: the text console / login shell belongs on HDMI (fb0) only - never on the small screen (fb1)
+CL=/boot/firmware/cmdline.txt; [ -f "$CL" ] || CL=/boot/cmdline.txt
+if [ -f "$CL" ]; then
+  [ -e "$CL.flipos-bak" ] || cp -a "$CL" "$CL.flipos-bak"
+  sed -i -E 's/ ?fbcon=(map:[1-9][^ ]*|font:[^ ]*|rotate:[^ ]*)//g' "$CL"        # drop LCD-show's console-on-small-screen options
+  for t in fbcon=map:0 logo.nologo vt.global_cursor_default=0; do grep -qw -- "$t" "$CL" || sed -i "1s|\$| $t|" "$CL"; done
+fi
+# <<< console
+
 # SPI on for the GPIO screen
 CT=/boot/firmware/config.txt; [ -f "$CT" ] || CT=/boot/config.txt
 grep -q '^dtparam=spi=on' "$CT" || echo 'dtparam=spi=on' >> "$CT"
@@ -83,7 +92,8 @@ U
 cat > /etc/systemd/system/flipos-display.service <<'U'
 [Unit]
 Description=FlipOS UI on the GPIO screen
-After=flipos-daemon.service
+After=sysinit.target
+Wants=flipos-daemon.service
 [Service]
 ExecStart=/usr/bin/python3 /opt/flipos/flipdisplay.py
 Restart=always
