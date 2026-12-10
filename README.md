@@ -153,6 +153,7 @@ journalctl -u lightdm        -n 40 --no-pager     # desktop login
 | No HDMI output | LCD-show can remove the Pi 5's HDMI graphics driver line: run `sudo flipos-lcdshow-cleanup` (report), then `--apply`, and reboot. Check `journalctl -u lightdm -n 40 --no-pager` |
 | Desktop keeps restarting | an old copy of FlipOS is installed — update (see above) and check the version in `sudo bash flipos-diag.sh`. FlipOS never restarts a desktop that is already showing |
 | HDMI picture is 4:3 / wrong size (sometimes) | `sudo env DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 xrandr` shows `0mm x 0mm` and only 1024x768 / 800x600 / 640x480 when the TV did not tell the Pi its size (EDID). Causes: the TV was still waking up when the desktop started, or a flaky micro-HDMI cable/adapter/KVM (check: `sudo wc -c /sys/class/drm/card1-HDMI-A-2/edid`, 0 = not read, 256 = good; try the other port or a better cable). FlipOS waits for the EDID, asks the kernel to look again, and for 90 s after start/re-plug keeps the desktop on the TV's real size. If the TV stays silent it uses the size it remembered from the last good start (`/etc/flipos/hdmi.res.learned`), else 1280x720 (16:9). Set your own: `echo 1920x1080 \| sudo tee /etc/flipos/hdmi.res`. Some TVs also show 16:9 as 4:3 when their *Picture size / Aspect ratio* is not *Auto / 16:9 / Just Scan / PC* |
+| Picture goes slightly outside the screen (overscan) | the TV crops the edges of anything it recognises as a TV picture (1080p/720p). Best fix is on the TV: *Picture size / Aspect ratio* → **Just Scan / Screen Fit / Full Pixel / Native** (names vary), or set that HDMI input to **PC** or **Game** mode, and turn **Overscan** off. FlipOS already sends the size it makes up itself (when the TV does not report one) with PC-style timings so TVs do not crop it. Last resort in software: add `,margin_left=48,margin_right=48,margin_top=27,margin_bottom=27` after the size in the `video=HDMI-A-2:1920x1080@60` option in `/boot/firmware/cmdline.txt` (about 5 % each way) |
 | Web page says it can't reach the Pi | open it with `?token=…` (`sudo cat /etc/flipos/token`) |
 | Kodi does not start | `sudo apt install -y kodi cage xwayland`, then pick Kodi in *HDMI / Media* |
 | TV turns off when leaving Kodi | In Kodi: Settings → System → Input → Peripherals → CEC Adapter → set "power off devices when stopping Kodi" to not power off |
@@ -188,4 +189,4 @@ sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/lo
 ```
 
 ## Credits and license
-Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs.
+Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs. Add a license file before sharing widely.
