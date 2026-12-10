@@ -152,7 +152,7 @@ journalctl -u lightdm        -n 40 --no-pager     # desktop login
 | Stuck on the calibration screen | tap the three + targets on the real screen, or press any key / click the web page to skip for now (it asks again next start) |
 | No HDMI output | LCD-show can remove the Pi 5's HDMI graphics driver line: run `sudo flipos-lcdshow-cleanup` (report), then `--apply`, and reboot. Check `journalctl -u lightdm -n 40 --no-pager` |
 | Desktop keeps restarting | an old copy of FlipOS is installed — update (see above) and check the version in `sudo bash flipos-diag.sh`. FlipOS never restarts a desktop that is already showing |
-| HDMI picture is 4:3 / wrong size (sometimes) | the Pi picks the screen size from the monitor's EDID; if it starts before the monitor has answered it falls back to 4:3. FlipOS now waits for the EDID before starting the desktop and switches X11 to the monitor's preferred mode if it came up wrong. If it still happens, `sudo bash flipos-diag.sh` shows the EDID size and modes; a flaky cable/port or a KVM/adapter can also cause it (try the other micro-HDMI port or a different cable). To force a size, add e.g. `video=HDMI-A-2:1920x1080@60` to `/boot/firmware/cmdline.txt` (HDMI-A-1 or -A-2 = the port; keep it on one line) and reboot |
+| HDMI picture is 4:3 / wrong size (sometimes) | `sudo env DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 xrandr` shows `0mm x 0mm` and only 1024x768 / 800x600 / 640x480 when the TV did not tell the Pi its size (EDID). Causes: the TV was still waking up when the desktop started, or a flaky micro-HDMI cable/adapter/KVM (check: `sudo wc -c /sys/class/drm/card1-HDMI-A-2/edid`, 0 = not read, 256 = good; try the other port or a better cable). FlipOS waits for the EDID, asks the kernel to look again, and for 90 s after start/re-plug keeps the desktop on the TV's real size. If the TV stays silent it uses the size it remembered from the last good start (`/etc/flipos/hdmi.res.learned`), else 1280x720 (16:9). Set your own: `echo 1920x1080 \| sudo tee /etc/flipos/hdmi.res`. Some TVs also show 16:9 as 4:3 when their *Picture size / Aspect ratio* is not *Auto / 16:9 / Just Scan / PC* |
 | Web page says it can't reach the Pi | open it with `?token=…` (`sudo cat /etc/flipos/token`) |
 | Kodi does not start | `sudo apt install -y kodi cage xwayland`, then pick Kodi in *HDMI / Media* |
 | TV turns off when leaving Kodi | In Kodi: Settings → System → Input → Peripherals → CEC Adapter → set "power off devices when stopping Kodi" to not power off |
@@ -188,4 +188,4 @@ sudo rm -rf /opt/flipos /etc/flipos /etc/systemd/system/flipos-*.service /usr/lo
 ```
 
 ## Credits and license
-Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs.
+Inspired by [Flipper One](https://flipper.net/pages/flipper-one) and its UI docs. Add a license file before sharing widely.

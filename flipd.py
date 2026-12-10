@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06j'
+VERSION = '2026-12-06l'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -145,6 +145,9 @@ def cec(cmd):
 def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
     cec('on 0'); cec('as')
 
+def set_fix_window():
+    global HDMI_FIX_UNTIL; HDMI_FIX_UNTIL = time.time() + 90
+
 def hdmi_edid_ok():  # has the monitor told us its size yet? (without it the Pi falls back to a 4:3 mode)
     for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'):
         if rd(p) == 'connected':
@@ -153,20 +156,59 @@ def hdmi_edid_ok():  # has the monitor told us its size yet? (without it the Pi 
             except OSError: pass
     return False
 
-def hdmi_mode_fix():  # X11 desktop came up in a mode that is not the monitor's preferred one (often 4:3): switch to the preferred mode
-    env = dict(os.environ, DISPLAY=':0', XAUTHORITY='/var/run/lightdm/root/:0')
-    try: out = subprocess.run(['xrandr'], capture_output=True, text=True, timeout=10, env=env).stdout
-    except (OSError, subprocess.TimeoutExpired): return
-    name = None; fix = []
+RES_USER, RES_LEARNED = '/etc/flipos/hdmi.res', '/etc/flipos/hdmi.res.learned'   # your own size / the size remembered from the last time the TV answered
+CEA = {'1920x1080': '148.50 1920 2008 2052 2200 1080 1084 1089 1125 +hsync +vsync', '1280x720': '74.25 1280 1390 1430 1650 720 725 730 750 +hsync +vsync',
+       '1360x768': '85.50 1360 1424 1536 1792 768 771 777 795 +hsync +vsync', '1366x768': '85.25 1366 1436 1579 1792 768 771 774 798 +hsync +vsync'}
+
+def xr(args, env, t=15):
+    try: return subprocess.run(['xrandr'] + args, capture_output=True, text=True, timeout=t, env=env).stdout
+    except (OSError, subprocess.TimeoutExpired): return ''
+
+def xr_parse(out):  # connected outputs -> current mode, preferred mode ('+'), all modes
+    res = {}; name = None
     for l in out.splitlines():
-        if not l.startswith(' '): name = l.split()[0] if ' connected' in l else None; continue
+        if not l.startswith(' '): name = l.split()[0] if ' connected' in l else None; res[name] = dict(cur=None, pref=None, modes=[]) if name else None; continue
         t = l.split()
-        if name and len(t) > 1 and any('*' in x for x in t[1:]) and not any('+' in x for x in t[1:]): fix.append(name)
-    for n in fix:
-        try: subprocess.run(['xrandr', '--output', n, '--auto'], env=env, timeout=15)
-        except (OSError, subprocess.TimeoutExpired): pass
+        if name and t:
+            res[name]['modes'].append(t[0]); fl = ' '.join(t[1:])
+            if '*' in fl: res[name]['cur'] = t[0]
+            if '+' in fl: res[name]['pref'] = t[0]
+    return {k: v for k, v in res.items() if k and v}
+
+def xr_custom(name, res, modes, env):  # add a 16:9 mode by hand (used when the TV's own list of sizes is missing)
+    mode = res + '_flipos'
+    if mode not in modes:
+        line = CEA.get(res)
+        if not line:
+            w, h = res.split('x'); c = subprocess.run(['cvt', w, h, '60'], capture_output=True, text=True, timeout=10).stdout
+            m = [l for l in c.splitlines() if l.startswith('Modeline')]
+            line = m[0].split(None, 2)[2] if m else None
+        if not line: return
+        xr(['--newmode', mode] + line.split(), env); xr(['--addmode', name, mode], env)
+    xr(['--output', name, '--mode', mode], env)
+
+def hdmi_mode_fix():  # keep the X11 desktop on the TV's real size, not the 4:3 fallback
+    env = dict(os.environ, DISPLAY=':0', XAUTHORITY='/var/run/lightdm/root/:0')
+    info = xr_parse(xr([], env))
+    if not info: return
+    if any(v['pref'] is None for v in info.values()):          # no preferred size listed = the TV's EDID was not read: ask the kernel to look again
+        for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'):
+            if rd(p) == 'connected':
+                try: open(p, 'w').write('detect')
+                except OSError: pass
+        time.sleep(1.5); info = xr_parse(xr([], env)) or info
+    for name, v in info.items():
+        if v['pref']:
+            if v['cur'] != v['pref']: xr(['--output', name, '--auto'], env)
+            elif rd(RES_LEARNED) != v['pref']:
+                try: open(RES_LEARNED, 'w').write(v['pref'])       # remember the TV's real size for the times it does not answer
+                except OSError: pass
+        else:
+            res = (rd(RES_USER) or rd(RES_LEARNED) or '1280x720').strip()
+            if re.match(r'^\d{3,4}x\d{3,4}$', res) and v['cur'] != res + '_flipos' and v['cur'] != res: xr_custom(name, res, v['modes'], env)
 
 HDMI_SETTLE = 3
+HDMI_FIX_UNTIL = 0.0   # until this time the watcher keeps checking that the desktop uses the monitor's preferred size
 UP = {'lightdm': 'wf-panel-pi|pcmanfm|lxpanel|xfce4-panel|plasmashell|gnome-shell|cinnamon|mate-panel', 'flipos-kodi': 'kodi'}   # desktop shell / Kodi (not the login greeter)
 def hdmi_up(unit):  # is the picture really there, not just a running service? (any user - the desktop may run as your own account)
     p = sh(['pgrep', UP[unit]]).split()
@@ -190,13 +232,13 @@ def _hdmi_apply(force=False):
             time.sleep(.5)
             if act(want) == 'active' and hdmi_up(want):
                 threading.Timer(2, tv_wake).start()                                  # wake the TV and select this input
-                if want == 'lightdm': threading.Timer(5, hdmi_mode_fix).start()
+                if want == 'lightdm': set_fix_window()
                 return
         if attempt == 0: sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)   # did not come up: one more try; the last attempt is left running
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
     sh(['systemctl', 'is-system-running', '--wait'], 90)   # at boot: let the system finish starting first
-    last = None; off = 0; prev_eff = False
+    last = None; off = 0; prev_eff = False; prev_c = False
     while True:
         c = hdmi_connected(); off = 0 if c else off + 1
         eff = c or off < 3                                  # "unplugged" only after 3 polls (~6 s) without a monitor
@@ -205,7 +247,9 @@ def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> sto
                 if hdmi_edid_ok(): break
                 time.sleep(1.5)
             time.sleep(2)
-        prev_eff = eff
+        if c and not prev_c: set_fix_window()
+        prev_c = c; prev_eff = eff
+        if time.time() < HDMI_FIX_UNTIL: hdmi_mode_fix()   # no-op unless the size is not the monitor's preferred one
         cur = (eff, rd(HDMI_MODE, 'desktop'))
         force = hdmi_force.is_set(); hdmi_force.clear()
         if force or cur != last: last = cur; hdmi_apply(force)
