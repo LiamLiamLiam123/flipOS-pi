@@ -2,7 +2,7 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
-VERSION = '2026-12-06m'
+VERSION = '2026-12-06n'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np

@@ -41,6 +41,7 @@ cp -r "$SRC/flipd.py" "$SRC/flipdisplay.py" "$SRC/ui" /opt/flipos/
 install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
 install -m 755 "$SRC/flipos-lcdshow-cleanup.sh" /usr/local/bin/flipos-lcdshow-cleanup
 install -m 755 "$SRC/flipos-diag.sh" /usr/local/bin/flipos-diag
+install -m 755 "$SRC/flipos-hdmi-size.sh" /usr/local/bin/flipos-hdmi-size
 if [ ! -f /etc/flipos/display.json ] || { grep -q '"driver": "st7789"' /etc/flipos/display.json && grep -q '"rst": 27' /etc/flipos/display.json && grep -q '"bl": 18' /etc/flipos/display.json; }; then
   [ -f /etc/flipos/display.json ] && cp /etc/flipos/display.json /etc/flipos/display.json.bak   # was the untouched old default
   cp "$SRC/display.example.json" /etc/flipos/display.json                                      # 3.5" 480x320 RPi LCD + XPT2046 touch

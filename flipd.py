@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06m'
+VERSION = '2026-12-06n'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -176,17 +176,17 @@ def xr_parse(out):  # connected outputs -> current mode, preferred mode ('+'), a
     return {k: v for k, v in res.items() if k and v}
 
 def xr_custom(name, res, modes, env):  # add a 16:9 mode by hand (used when the TV's own list of sizes is missing)
-    # PC-style (CVT) timings on purpose: a TV recognises exact TV timings (1080p/720p), treats them as video and crops the edges (overscan);
-    # CVT timings are not a TV format, so the TV treats the input as a PC and shows the whole picture.
-    mode = res + '_pc'
+    # default = standard TV/DMT timings: the TV knows the picture shape (no stretching). If the TV crops the edges (overscan) set the TV to
+    # Just Scan / Screen Fit / PC mode. Alternative: echo pc > /etc/flipos/hdmi.timing  (PC-style CVT timings, some TVs then stretch the picture).
+    pc = rd('/etc/flipos/hdmi.timing') == 'pc'; mode = res + ('_pc' if pc else '_tv')
     if mode not in modes:
-        line = None
-        try:
-            w, h = res.split('x'); c = subprocess.run(['cvt', w, h, '60'], capture_output=True, text=True, timeout=10).stdout
-            m = [l for l in c.splitlines() if l.startswith('Modeline')]
-            line = m[0].split(None, 2)[2] if m else None
-        except (OSError, subprocess.TimeoutExpired, ValueError): pass
-        if not line and res in CEA: line = CEA[res].replace('+hsync +vsync', '-hsync -vsync')      # no cvt tool: TV timings with flipped polarity are not matched as a TV format either
+        line = None if pc else CEA.get(res)
+        if not line:
+            try:
+                w, h = res.split('x'); c = subprocess.run(['cvt', w, h, '60'], capture_output=True, text=True, timeout=10).stdout
+                m = [l for l in c.splitlines() if l.startswith('Modeline')]
+                line = m[0].split(None, 2)[2] if m else None
+            except (OSError, subprocess.TimeoutExpired, ValueError): pass
         if not line: return
         xr(['--newmode', mode] + line.split(), env); xr(['--addmode', name, mode], env)
     xr(['--output', name, '--mode', mode], env)
@@ -209,7 +209,7 @@ def hdmi_mode_fix():  # keep the X11 desktop on the TV's real size, not the 4:3 
                 except OSError: pass
         else:
             res = (rd(RES_USER) or rd(RES_LEARNED) or '1280x720').strip()
-            if re.match(r'^\d{3,4}x\d{3,4}$', res) and v['cur'] != res + '_pc': xr_custom(name, res, v['modes'], env)
+            if re.match(r'^\d{3,4}x\d{3,4}$', res) and v['cur'] not in (res + '_tv', res + '_pc'): xr_custom(name, res, v['modes'], env)
 
 HDMI_SETTLE = 3
 HDMI_FIX_UNTIL = 0.0   # until this time the watcher keeps checking that the desktop uses the monitor's preferred size
