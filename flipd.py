@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06h'
+VERSION = '2026-12-06i'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 

@@ -130,11 +130,34 @@ SuccessExitStatus=143 SIGTERM
 Restart=on-failure
 U
 
+cat > /usr/local/bin/flipos-console-off <<'U'
+#!/bin/sh
+# Release the text console (login shell, boot text, cursor) from the framebuffers so only FlipOS draws on the small screen.
+# To keep a console on HDMI instead: sudo touch /etc/flipos/keep-console
+[ -e /etc/flipos/keep-console ] && exit 0
+for v in /sys/class/vtconsole/vtcon*; do grep -q 'frame buffer' "$v/name" 2>/dev/null && echo 0 > "$v/bind"; done
+exit 0
+U
+chmod +x /usr/local/bin/flipos-console-off
+cat > /etc/systemd/system/flipos-console.service <<'U'
+[Unit]
+Description=Keep the text console off the small screen
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=sysinit.target getty@tty1.service flipos-display.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/flipos-console-off
+RemainAfterExit=yes
+[Install]
+WantedBy=sysinit.target
+U
+
 systemctl set-default multi-user.target
 systemctl disable lightdm 2>/dev/null || true
 systemctl daemon-reload
-systemctl enable flipos-daemon flipos-display
-[ -d /run/systemd/system ] && systemctl restart flipos-daemon flipos-display || true   # restart so re-running the installer applies updates
+systemctl enable flipos-console flipos-daemon flipos-display
+[ -d /run/systemd/system ] && systemctl restart flipos-console flipos-daemon flipos-display || true   # restart so re-running the installer applies updates
 
 echo; echo "FlipOS installed. Edit /etc/flipos/display.json to match your screen/buttons, then: sudo reboot"
 echo "Web UI (optional, from another device): http://flipos.local:8080/?token=$(cat /etc/flipos/token)"

@@ -4,10 +4,11 @@
 OUT="${SUDO_USER:+/home/$SUDO_USER}"; OUT="${OUT:-$HOME}/flipos-diag.txt"
 BOOT=/boot/firmware; [ -d "$BOOT" ] || BOOT=/boot
 {
-echo "## versions (want 2026-12-06h twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
+echo "## versions (want 2026-12-06i twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
 echo "## os / kernel"; . /etc/os-release; echo "$PRETTY_NAME  $(uname -r)"; tr -d '\0' </proc/device-tree/model 2>/dev/null; echo
 echo "## framebuffers"; for f in /sys/class/graphics/fb[0-9]*; do [ -e "$f/name" ] && echo "$(basename $f) $(cat $f/name) $(cat $f/virtual_size)"; done
 echo "## HDMI connectors"; for s in /sys/class/drm/card*-*/status; do echo "$s $(cat $s)"; done; ls /dev/dri 2>&1
+echo "## text console (should be bound to nothing, or fb0 only)"; echo "running cmdline: $(cat /proc/cmdline)"; for v in /sys/class/vtconsole/vtcon*; do echo "$v: $(cat $v/name | tr '\n' ' ') bind=$(cat $v/bind)"; done; ls /etc/flipos/keep-console 2>&1 | head -1; dmesg 2>/dev/null | grep -i fbcon | tail -5
 echo "## config.txt"; grep -vE '^\s*(#|$)' "$BOOT/config.txt"
 echo "## cmdline"; cat "$BOOT/cmdline.txt"
 echo "## services"; echo "default target: $(systemctl get-default)"; for u in lightdm flipos-daemon flipos-display flipos-kodi; do echo "$u: $(systemctl is-active $u)"; done; echo "hdmi.mode: $(cat /etc/flipos/hdmi.mode 2>&1)"

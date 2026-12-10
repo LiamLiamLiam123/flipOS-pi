@@ -2,7 +2,7 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
-VERSION = '2026-12-06h'
+VERSION = '2026-12-06i'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
@@ -94,6 +94,13 @@ class FbLCD:  # draws into /dev/fbN; the kernel driver does all the panel-specif
         if buf == s.last: return
         s.last = buf; s.f.seek(0); s.f.write(buf)
 
+def unbind_console(root='/sys/class/vtconsole'):  # frees every framebuffer from the text console (login shell, boot text, cursor); HDMI shows the desktop/Kodi instead
+    if os.path.exists('/etc/flipos/keep-console'): return
+    for p in sorted(glob.glob(root + '/vtcon*')):
+        try:
+            if 'frame buffer' in open(p + '/name').read(): open(p + '/bind', 'w').write('0')
+        except OSError: pass
+
 def make_lcd():
     fb = C.get('fb', 'auto')
     if not SIM and fb != 'off':
@@ -104,6 +111,7 @@ def make_lcd():
                 if path: break
                 time.sleep(.5)
         if path:
+            unbind_console()
             try:
                 try: open('/sys/class/graphics/fbcon/cursor_blink', 'w').write('0')     # no blinking console cursor over the UI
                 except OSError: pass
