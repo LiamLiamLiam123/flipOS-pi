@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06i'
+VERSION = '2026-12-06j'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -145,6 +145,27 @@ def cec(cmd):
 def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
     cec('on 0'); cec('as')
 
+def hdmi_edid_ok():  # has the monitor told us its size yet? (without it the Pi falls back to a 4:3 mode)
+    for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'):
+        if rd(p) == 'connected':
+            try:
+                if len(open(os.path.dirname(p) + '/edid', 'rb').read()) >= 128: return True
+            except OSError: pass
+    return False
+
+def hdmi_mode_fix():  # X11 desktop came up in a mode that is not the monitor's preferred one (often 4:3): switch to the preferred mode
+    env = dict(os.environ, DISPLAY=':0', XAUTHORITY='/var/run/lightdm/root/:0')
+    try: out = subprocess.run(['xrandr'], capture_output=True, text=True, timeout=10, env=env).stdout
+    except (OSError, subprocess.TimeoutExpired): return
+    name = None; fix = []
+    for l in out.splitlines():
+        if not l.startswith(' '): name = l.split()[0] if ' connected' in l else None; continue
+        t = l.split()
+        if name and len(t) > 1 and any('*' in x for x in t[1:]) and not any('+' in x for x in t[1:]): fix.append(name)
+    for n in fix:
+        try: subprocess.run(['xrandr', '--output', n, '--auto'], env=env, timeout=15)
+        except (OSError, subprocess.TimeoutExpired): pass
+
 HDMI_SETTLE = 3
 UP = {'lightdm': 'wf-panel-pi|pcmanfm|lxpanel|xfce4-panel|plasmashell|gnome-shell|cinnamon|mate-panel', 'flipos-kodi': 'kodi'}   # desktop shell / Kodi (not the login greeter)
 def hdmi_up(unit):  # is the picture really there, not just a running service? (any user - the desktop may run as your own account)
@@ -168,15 +189,24 @@ def _hdmi_apply(force=False):
         for _ in range(40):                                                          # up to ~20 s for the picture to appear
             time.sleep(.5)
             if act(want) == 'active' and hdmi_up(want):
-                threading.Timer(2, tv_wake).start(); return                          # wake the TV and select this input
+                threading.Timer(2, tv_wake).start()                                  # wake the TV and select this input
+                if want == 'lightdm': threading.Timer(5, hdmi_mode_fix).start()
+                return
         if attempt == 0: sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)   # did not come up: one more try; the last attempt is left running
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
     sh(['systemctl', 'is-system-running', '--wait'], 90)   # at boot: let the system finish starting first
-    last = None; off = 0
+    last = None; off = 0; prev_eff = False
     while True:
         c = hdmi_connected(); off = 0 if c else off + 1
-        cur = (c or off < 3, rd(HDMI_MODE, 'desktop'))      # "unplugged" only after 3 polls (~6 s) without a monitor
+        eff = c or off < 3                                  # "unplugged" only after 3 polls (~6 s) without a monitor
+        if c and not prev_eff:                              # a monitor was just plugged in: let it present its size first, or the Pi picks 4:3
+            for _ in range(8):
+                if hdmi_edid_ok(): break
+                time.sleep(1.5)
+            time.sleep(2)
+        prev_eff = eff
+        cur = (eff, rd(HDMI_MODE, 'desktop'))
         force = hdmi_force.is_set(); hdmi_force.clear()
         if force or cur != last: last = cur; hdmi_apply(force)
         hdmi_force.wait(2)
