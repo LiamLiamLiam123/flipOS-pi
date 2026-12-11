@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06n'
+VERSION = '2026-12-06o'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -145,8 +145,9 @@ def cec(cmd):
 def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
     cec('on 0'); cec('as')
 
+OVS_DONE = {}
 def set_fix_window():
-    global HDMI_FIX_UNTIL; HDMI_FIX_UNTIL = time.time() + 90
+    global HDMI_FIX_UNTIL; HDMI_FIX_UNTIL = time.time() + 90; OVS_DONE.clear()
 
 def hdmi_edid_ok():  # has the monitor told us its size yet? (without it the Pi falls back to a 4:3 mode)
     for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'):
@@ -191,6 +192,21 @@ def xr_custom(name, res, modes, env):  # add a 16:9 mode by hand (used when the 
         xr(['--newmode', mode] + line.split(), env); xr(['--addmode', name, mode], env)
     xr(['--output', name, '--mode', mode], env)
 
+def overscan_matrix(w, h, pct):  # shrink the picture by pct % on every side: sample the desktop larger than the output, centred
+    k = 1 / (1 - 2 * pct / 100.0)
+    return f"{k:.5f},0,{-(k - 1) * w / 2:.2f},0,{k:.5f},{-(k - 1) * h / 2:.2f},0,0,1"
+
+def apply_overscan(info, env):  # /etc/flipos/hdmi.overscan = percent per side (set with: sudo flipos-hdmi-size overscan 3)
+    try: pct = float(rd('/etc/flipos/hdmi.overscan') or 0)
+    except ValueError: pct = 0
+    for name, v in info.items():
+        cur = (v.get('cur') or '').split('_')[0]
+        m = re.match(r'^(\d+)x(\d+)$', cur)
+        key = (name, cur, pct)
+        if not m or OVS_DONE.get(name) == key: continue
+        OVS_DONE[name] = key
+        xr(['--output', name, '--transform', overscan_matrix(int(m[1]), int(m[2]), pct) if pct > 0 else '1,0,0,0,1,0,0,0,1'], env)
+
 def hdmi_mode_fix():  # keep the X11 desktop on the TV's real size, not the 4:3 fallback
     env = dict(os.environ, DISPLAY=':0', XAUTHORITY='/var/run/lightdm/root/:0')
     info = xr_parse(xr([], env))
@@ -210,6 +226,7 @@ def hdmi_mode_fix():  # keep the X11 desktop on the TV's real size, not the 4:3 
         else:
             res = (rd(RES_USER) or rd(RES_LEARNED) or '1280x720').strip()
             if re.match(r'^\d{3,4}x\d{3,4}$', res) and v['cur'] not in (res + '_tv', res + '_pc'): xr_custom(name, res, v['modes'], env)
+    apply_overscan(xr_parse(xr([], env)) or info, env)
 
 HDMI_SETTLE = 3
 HDMI_FIX_UNTIL = 0.0   # until this time the watcher keeps checking that the desktop uses the monitor's preferred size
