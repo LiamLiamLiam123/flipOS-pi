@@ -65,6 +65,12 @@ CT=/boot/firmware/config.txt; [ -f "$CT" ] || CT=/boot/config.txt
 grep -q '^dtparam=spi=on' "$CT" || echo 'dtparam=spi=on' >> "$CT"
 
 # desktop starts on demand when HDMI is plugged in (see flipd hdmi_watch)
+# The small screen's touch belongs to FlipOS only: hide it from Kodi (cage/libinput) and the desktop, which would treat it as a mouse
+cat > /etc/udev/rules.d/90-flipos-ignore-touch.rules <<'U'
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*ADS7846*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+U
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
 mkdir -p /etc/X11/xorg.conf.d      # touching the small screen must not move the desktop's mouse pointer on HDMI
 cat > /etc/X11/xorg.conf.d/90-flipos-ignore-touch.conf <<'U'
 Section "InputClass"
@@ -158,7 +164,8 @@ systemctl set-default multi-user.target
 systemctl disable lightdm 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable flipos-console flipos-daemon flipos-display
-[ -d /run/systemd/system ] && systemctl restart flipos-console flipos-daemon flipos-display || true   # restart so re-running the installer applies updates
+[ -d /run/systemd/system ] && systemctl restart flipos-console flipos-daemon flipos-display || true
+[ -d /run/systemd/system ] && systemctl is-active --quiet flipos-kodi && systemctl restart flipos-kodi || true   # Kodi picks up the touch rule on its next start   # restart so re-running the installer applies updates
 
 echo; echo "FlipOS installed. Edit /etc/flipos/display.json to match your screen/buttons, then: sudo reboot"
 echo "Web UI (optional, from another device): http://flipos.local:8080/?token=$(cat /etc/flipos/token)"
