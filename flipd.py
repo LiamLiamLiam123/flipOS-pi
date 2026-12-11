@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06q'
+VERSION = '2026-12-06r'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -176,6 +176,11 @@ def xr_parse(out):  # connected outputs -> current mode, preferred mode ('+'), a
             if '+' in fl: res[name]['pref'] = t[0]
     return {k: v for k, v in res.items() if k and v}
 
+def tv_safe(res):  # TVs always accept the standard TV sizes; PC-style sizes (1360x768, 1024x768 ...) can leave a TV's screen black
+    m = re.match(r'^(\d+)x(\d+)$', res or '')
+    if not m: return '1280x720'
+    return res if res in ('1280x720', '1920x1080') else ('1920x1080' if int(m[2]) > 800 else '1280x720')
+
 def xr_custom(name, res, modes, env):  # add a 16:9 mode by hand (used when the TV's own list of sizes is missing)
     # default = standard TV/DMT timings: the TV knows the picture shape (no stretching). If the TV crops the edges (overscan) set the TV to
     # Just Scan / Screen Fit / PC mode. Alternative: echo pc > /etc/flipos/hdmi.timing  (PC-style CVT timings, some TVs then stretch the picture).
@@ -224,7 +229,7 @@ def hdmi_mode_fix():  # keep the X11 desktop on the TV's real size, not the 4:3 
                 try: open(RES_LEARNED, 'w').write(v['pref'])       # remember the TV's real size for the times it does not answer
                 except OSError: pass
         else:
-            res = (rd(RES_USER) or rd(RES_LEARNED) or '1280x720').strip()
+            res = tv_safe((rd(RES_USER) or rd(RES_LEARNED) or '1280x720').strip())
             if re.match(r'^\d{3,4}x\d{3,4}$', res) and v['cur'] not in (res + '_tv', res + '_pc'): xr_custom(name, res, v['modes'], env)
     apply_overscan(xr_parse(xr([], env)) or info, env)
 
