@@ -120,6 +120,18 @@ exit 0
 U
 chmod +x /usr/local/bin/flipos-kodi-stop
 
+cat > /usr/local/bin/flipos-cec-perm <<'U'
+#!/bin/sh
+# Kodi uses the first CEC adapter it can open. On the Pi 5 that is /dev/cec0 (HDMI-A-1) even when the TV is on HDMI-A-2 (/dev/cec1),
+# so Kodi finds no TV. Only the adapter of a connected HDMI port stays available to Kodi.
+for pair in HDMI-A-1:/dev/cec0 HDMI-A-2:/dev/cec1; do
+  c=${pair%%:*}; d=${pair#*:}; [ -e "$d" ] || continue
+  if grep -qx connected /sys/class/drm/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; else chmod 600 "$d"; fi
+done
+exit 0
+U
+chmod +x /usr/local/bin/flipos-cec-perm
+
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
 [Unit]
 Description=FlipOS media box (Kodi on HDMI)
@@ -129,6 +141,7 @@ User=flip
 PAMName=login
 TTYPath=/dev/tty7
 StandardInput=tty
+ExecStartPre=+/usr/local/bin/flipos-cec-perm
 ExecStart=/usr/bin/cage -s -- /usr/bin/kodi-standalone
 ExecStop=/usr/local/bin/flipos-kodi-stop
 KillMode=mixed
