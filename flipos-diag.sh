@@ -4,11 +4,12 @@
 OUT="${SUDO_USER:+/home/$SUDO_USER}"; OUT="${OUT:-$HOME}/flipos-diag.txt"
 BOOT=/boot/firmware; [ -d "$BOOT" ] || BOOT=/boot
 {
-echo "## versions (want 2026-12-06r twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
+echo "## versions (want 2026-12-06s twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
 echo "## os / kernel"; . /etc/os-release; echo "$PRETTY_NAME  $(uname -r)"; tr -d '\0' </proc/device-tree/model 2>/dev/null; echo
 echo "## framebuffers"; for f in /sys/class/graphics/fb[0-9]*; do [ -e "$f/name" ] && echo "$(basename $f) $(cat $f/name) $(cat $f/virtual_size)"; done
 echo "## HDMI modes / EDID (first mode = the monitor's preferred one)"; for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo "$d: edid bytes=$(wc -c < $d/edid)"; head -4 $d/modes; }; done; DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 xrandr 2>&1 | head -12
 echo "## Kodi log (screen size + CEC)"; for k in /home/*/.kodi/temp/kodi.log; do [ -f "$k" ] && { echo "--- $k"; grep -iE "resolution|screen mode|cec|adapter" "$k" | head -25; }; done; ls -l /dev/cec* 2>&1
+echo "## HDMI default at boot: $(cat /etc/flipos/hdmi.boot 2>&1)   current: $(cat /etc/flipos/hdmi.mode 2>&1)"
 echo "## HDMI size settings"; echo "boot video options: $(grep -o 'video=[^ ]*' /proc/cmdline | tr '\n' ' ')"; echo "overscan setting: $(cat /etc/flipos/hdmi.overscan 2>&1)"; ls /etc/udev/rules.d/90-flipos-ignore-touch.rules 2>&1
 echo "## HDMI size memory"; echo "your size: $(cat /etc/flipos/hdmi.res 2>&1)   remembered: $(cat /etc/flipos/hdmi.res.learned 2>&1)"
 echo "## HDMI connectors"; for s in /sys/class/drm/card*-*/status; do echo "$s $(cat $s)"; done; ls /dev/dri 2>&1
@@ -23,6 +24,7 @@ echo "## lightdm config"; cat /etc/lightdm/lightdm.conf 2>/dev/null; for f in /e
 echo "## greeter / session logs"; ls -la /var/log/lightdm 2>/dev/null; tail -n 25 /var/log/lightdm/seat0-greeter.log 2>/dev/null; for h in /home/*; do [ -f "$h/.xsession-errors" ] && { echo "--- $h/.xsession-errors"; tail -n 20 "$h/.xsession-errors"; }; done
 echo "## session / crash messages this boot"; journalctl -b --no-pager 2>/dev/null | grep -iE "labwc|wayfire|lightdm|polkit|segfault|coredump|session" | tail -40
 echo "## desktop processes"; ps -eo pid,user,args | grep -E "Xorg|Xwayland|lightdm|labwc|wayfire|startx|pcmanfm|cage" | grep -v grep | cut -c1-120
+echo "## touch device as the desktop/Kodi see it (want: LIBINPUT_IGNORE_DEVICE=1, ID_SEAT=flipos-touch, no ID_INPUT)"; for e in $(grep -l ADS7846 /sys/class/input/event*/device/name 2>/dev/null | sed "s|/sys/class/input/\(event[0-9]*\)/.*|\1|"); do udevadm info /dev/input/$e | grep -E "ID_SEAT|LIBINPUT_IGNORE|ID_INPUT|TAGS"; done; ls /etc/udev/rules.d/*flipos* 2>&1
 echo "## input devices"; grep -iE -B1 -A5 "ads7846|touch" /proc/bus/input/devices; ls /dev/input
 echo "## kernel messages"; dmesg 2>/dev/null | grep -iE "ili9486|fbtft|ads7846|tft35a|vc4|hdmi|drm|fb1" | tail -30
 echo "## flipos config"; cat /etc/flipos/display.json 2>&1; ls -la /etc/flipos

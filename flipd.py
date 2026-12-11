@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06r'
+VERSION = '2026-12-06s'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -441,5 +441,13 @@ class H(BaseHTTPRequestHandler):
         self.js({'out': POST[u.path[5:]](d)})
 
 if __name__ == '__main__':
-    if os.path.exists(HDMI_MODE): threading.Thread(target=hdmi_watch, daemon=True).start()
+    if os.path.exists(HDMI_MODE):
+        if not os.path.exists('/run/flipos-booted'):        # first start since power-on: HDMI always boots into the default (desktop), not into whatever was used last
+            b = rd('/etc/flipos/hdmi.boot', 'desktop')
+            if b in ('desktop', 'kodi', 'off'):
+                try: open(HDMI_MODE, 'w').write(b)
+                except OSError: pass
+            try: open('/run/flipos-booted', 'w').close()
+            except OSError: pass
+        threading.Thread(target=hdmi_watch, daemon=True).start()
     print(f'flipd {VERSION} on :{PORT}', flush=True); ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()

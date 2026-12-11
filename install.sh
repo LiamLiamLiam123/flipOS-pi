@@ -47,7 +47,8 @@ if [ ! -f /etc/flipos/display.json ] || { grep -q '"driver": "st7789"' /etc/flip
   cp "$SRC/display.example.json" /etc/flipos/display.json                                      # 3.5" 480x320 RPi LCD + XPT2046 touch
 fi
 cp "$SRC/display.st7789.example.json" /etc/flipos/
-[ -f /etc/flipos/hdmi.mode ] || echo desktop > /etc/flipos/hdmi.mode      # desktop | kodi | off
+[ -f /etc/flipos/hdmi.mode ] || echo desktop > /etc/flipos/hdmi.mode      # desktop | kodi | off  (what HDMI shows now)
+[ -f /etc/flipos/hdmi.boot ] || echo desktop > /etc/flipos/hdmi.boot      # what HDMI shows after every boot (Kodi only when you pick it)
 [ -f /etc/flipos/token ] || { head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/flipos/token; chmod 600 /etc/flipos/token; }
 echo flipos > /etc/hostname
 
@@ -66,9 +67,13 @@ grep -q '^dtparam=spi=on' "$CT" || echo 'dtparam=spi=on' >> "$CT"
 
 # desktop starts on demand when HDMI is plugged in (see flipd hdmi_watch)
 # The small screen's touch belongs to FlipOS only: hide it from Kodi (cage/libinput) and the desktop, which would treat it as a mouse
-cat > /etc/udev/rules.d/90-flipos-ignore-touch.rules <<'U'
-SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*ADS7846*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+cat > /etc/udev/rules.d/99-flipos-ignore-touch.rules <<'U'
+# The small screen's touch device belongs to FlipOS only. Move it to a seat of its own and hide it from libinput, so the desktop (X11)
+# and Kodi (cage/wlroots) never see it as a mouse. FlipOS reads /dev/input directly, so it is not affected.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*ADS7846*", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_INPUT}="", ENV{ID_INPUT_TOUCHSCREEN}="", ENV{ID_INPUT_MOUSE}="", ENV{ID_SEAT}="flipos-touch", TAG-="seat", TAG-="uaccess"
+SUBSYSTEM=="input", KERNEL=="mouse*", ATTRS{name}=="*ADS7846*", ENV{ID_INPUT}="", ENV{ID_SEAT}="flipos-touch", TAG-="seat"
 U
+rm -f /etc/udev/rules.d/90-flipos-ignore-touch.rules
 udevadm control --reload-rules 2>/dev/null || true
 udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
 mkdir -p /etc/X11/xorg.conf.d      # touching the small screen must not move the desktop's mouse pointer on HDMI

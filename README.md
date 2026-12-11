@@ -125,7 +125,8 @@ sudo bash flipos-diag.sh | head -5     # first lines show the installed version;
 | Path | Purpose |
 |---|---|
 | `/etc/flipos/display.json` | screen driver, size, rotation, pins, touch, optional font (`font_file`, `font_size`), framebuffer (`"fb": "auto"`, `"off"` forces raw SPI) |
-| `/etc/flipos/hdmi.mode` | `desktop`, `kodi` or `off` — what HDMI shows when plugged in |
+| `/etc/flipos/hdmi.mode` | `desktop`, `kodi` or `off` — what HDMI shows right now (changed from *HDMI / Media*) |
+| `/etc/flipos/hdmi.boot` | what HDMI shows after every boot (default `desktop`; set `kodi` to boot into Kodi). Picking Kodi in *HDMI / Media* lasts until the next reboot |
 | `/etc/flipos/token` | web page access token |
 | `/etc/flipos/ui.json` | saved app settings (router, SDR) |
 | `/etc/flipos/touch.json` | touch calibration (made on first start; redo from *System → Calibrate touch*) |
@@ -157,7 +158,7 @@ journalctl -u lightdm        -n 40 --no-pager     # desktop login
 | Picture is stretched | the made-up size (used only when the TV does not report one) now uses standard TV/DMT timings. Also check the TV's *Picture size / Aspect ratio* (Auto / 16:9 / Just Scan, not Zoom or Full-stretch). `echo pc \| sudo tee /etc/flipos/hdmi.timing` switches to PC-style timings (some TVs then stretch) |
 | Picture goes outside the screen (overscan) | the TV crops the edges. **Desktop:** `sudo flipos-hdmi-size overscan 3` shrinks the picture 3 % on every side, immediately and on every boot (try 2-6 until you see the whole picture; `overscan 0` turns it off). **Kodi:** it has its own setting, *Settings → System → Display → Video calibration* (move the corners until the arrows are just visible). Or fix it on the TV: *Picture size / Aspect ratio* → **Just Scan / Screen Fit / Full Pixel / Native**, or set the HDMI input to **PC / Game** mode |
 | HDMI stays black after boot | most often a forced size the TV refuses (PC-style sizes like 1360x768 or 1024x768 are the usual culprits). SSH in and run `sudo flipos-hdmi-size auto` then `sudo reboot`. No SSH? Put the SD card in a computer and delete every `video=HDMI-A-…` option from `cmdline.txt` on the boot partition. Then `sudo bash flipos-diag.sh` (sections *HDMI size settings*, *lightdm log*) shows whether the desktop is running. Use only TV sizes (1280x720, 1920x1080) |
-| Kodi or the desktop reacts when you touch the small screen | the installer adds a udev rule (`/etc/udev/rules.d/90-flipos-ignore-touch.rules`) so only FlipOS sees that touch device; re-run `sudo ./install.sh`, then restart Kodi (switch away and back in *HDMI / Media*) |
+| Kodi or the desktop reacts when you touch the small screen | the installer adds a udev rule (`/etc/udev/rules.d/99-flipos-ignore-touch.rules`) that moves that touch device to its own seat so only FlipOS sees it; re-run `sudo ./install.sh` and **reboot** (rules apply cleanly to Kodi/desktop only at start). Check: `sudo bash flipos-diag.sh`, section *touch device as the desktop/Kodi see it* |
 | Kodi's CEC adapter does not work / Kodi sees no TV | Kodi opens the first CEC adapter (`/dev/cec0` = HDMI-A-1) even when the TV is on HDMI-A-2 (`/dev/cec1`). The installer adds `flipos-cec-perm` (run before Kodi starts) so only the connected port's adapter is available to Kodi; re-run `sudo ./install.sh` and restart Kodi. Also turn on CEC on the TV (Samsung *Anynet+*, LG *Simplink*, Sony *Bravia Sync*, Philips *EasyLink*, TCL/Hisense *T-Link / CEC*). Quick test without Kodi: *HDMI / Media → TV on (CEC)*. Details: `sudo bash flipos-diag.sh` (section *Kodi log*) |
 | Web page says it can't reach the Pi | open it with `?token=…` (`sudo cat /etc/flipos/token`) |
 | Kodi does not start | `sudo apt install -y kodi cage xwayland`, then pick Kodi in *HDMI / Media* |
