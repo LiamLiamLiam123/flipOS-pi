@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import contextlib, glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-12a'
+VERSION = '2026-12-12b'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -35,7 +35,7 @@ def status():
                 temp=int(rd('/sys/class/thermal/thermal_zone0/temp', '0')) / 1000,
                 load=os.getloadavg()[0], mem=round(used), watts=watts(),
                 disk=round(100 * shutil.disk_usage('/').used / shutil.disk_usage('/').total), up=int(float(rd('/proc/uptime', '0').split()[0])),
-                hdmi_active=any(l == 'active' for l in sh(['systemctl', 'is-active', 'lightdm', 'flipos-kodi']).split()))
+                hdmi_active=any(l == 'active' for l in sh(['systemctl', 'is-active', 'lightdm', 'flipos-kodi']).split()), activity=activity())
 
 # ---- 1. WiFi router: wlan0 = uplink (STA), downstream = eth0 or a virtual AP on the same radio
 def nm_names(*a): return sh(['nmcli', '-t', '-f', 'NAME', 'con', 'show', *a]).splitlines()
@@ -77,9 +77,14 @@ def router(d):
     return '\n'.join(o for o in out if o) + f'\nRESULT: {"ON" if on else "OFF"}'
 
 # ---- 2. SDR: rtl_fm -> ffmpeg -> mp3 stream to the browser
+sdr_info = {}   # what the SDR is tuned to while it plays (shown on the web page)
 def kill_sdr():
     for p in sdr_procs: p.kill()
-    sdr_procs.clear()
+    sdr_procs.clear(); sdr_info.clear()
+
+def sdr_state():
+    if any(p.poll() is None for p in sdr_procs) and sdr_info: return dict(on=True, **sdr_info)   # a dead rtl_fm (no dongle) is not "in use"
+    return {'on': False}
 
 def stream_sdr(h, q):
     try: f = float(q['f'][0]); m = q.get('m', ['wbfm'])[0]
@@ -94,7 +99,7 @@ def stream_sdr(h, q):
             ff = subprocess.Popen(['ffmpeg', '-loglevel', 'quiet', '-f', 's16le', '-ar', '48000', '-ac', '1', '-i', '-',
                                    '-f', 'mp3', '-b:a', '96k', '-'], stdin=rf.stdout, stdout=subprocess.PIPE)
         except FileNotFoundError: return h.send_error(503, 'rtl-sdr/ffmpeg not installed')
-        rf.stdout.close(); mine = [rf, ff]; sdr_procs[:] = mine
+        rf.stdout.close(); mine = [rf, ff]; sdr_procs[:] = mine; sdr_info.update(freq=f, mode=m, via='browser')
     h.send_response(200); h.send_header('Content-Type', 'audio/mpeg'); h.send_header('Cache-Control', 'no-store'); h.end_headers()
     try:
         while True:
@@ -141,13 +146,113 @@ def log(*a): print('hdmi:', *a, flush=True)   # shows in: journalctl -u flipos-d
 def kodi_active():  # Kodi owns the CEC adapter while it runs (its TV-remote control) - nothing else may open it then
     return sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating')
 
+# TV remote -> Kodi. Kodi's own CEC (libcec inside Kodi) is unreliable on the Pi 5, so by default FlipOS owns the CEC adapter while Kodi runs:
+# one cec-client reads the remote's key presses and a virtual keyboard (uinput) types them, which Kodi reads like any keyboard.
+# /etc/flipos/cec.mode = bridge (default) | kodi (Kodi uses CEC itself). If the bridge cannot start, Kodi uses CEC itself.
+CEC_MODE = '/etc/flipos/cec.mode'; CEC_FLAG = os.environ.get('FLIPOS_CEC_FLAG', '/run/flipos-cec-bridge'); CEC_BIN = 'cec-client'
+CEC_KEYS = {0x00: 'KEY_ENTER', 0x01: 'KEY_UP', 0x02: 'KEY_DOWN', 0x03: 'KEY_LEFT', 0x04: 'KEY_RIGHT',    # CEC remote code -> keyboard key (Kodi's default keymap)
+            0x09: 'KEY_HOME', 0x0A: 'KEY_C', 0x0B: 'KEY_C', 0x0D: 'KEY_BACKSPACE', 0x2B: 'KEY_ENTER',   # root menu = home, setup/contents = context menu, exit = back
+            0x20: 'KEY_0', 0x21: 'KEY_1', 0x22: 'KEY_2', 0x23: 'KEY_3', 0x24: 'KEY_4', 0x25: 'KEY_5', 0x26: 'KEY_6', 0x27: 'KEY_7', 0x28: 'KEY_8', 0x29: 'KEY_9',
+            0x30: 'KEY_PAGEUP', 0x31: 'KEY_PAGEDOWN', 0x37: 'KEY_PAGEUP', 0x38: 'KEY_PAGEDOWN', 0x35: 'KEY_I',
+            0x44: 'KEY_P', 0x45: 'KEY_X', 0x46: 'KEY_SPACE', 0x48: 'KEY_R', 0x49: 'KEY_F', 0x4B: 'KEY_DOT', 0x4C: 'KEY_COMMA'}
+BR = {'proc': None, 'ui': None, 'ec': None, 'down': None, 'seen': 0.0, 'want': False, 'last': 0.0, 'kl': threading.Lock()}
+
+def make_uinput():
+    from evdev import UInput, ecodes
+    return UInput({ecodes.EV_KEY: sorted({getattr(ecodes, k) for k in CEC_KEYS.values()})}, name='FlipOS CEC remote'), ecodes
+
+def bridge_alive():
+    p = BR['proc']; return bool(p and p.poll() is None)
+
+def bridge_cmd(text):   # commands for cec-client: "on 0", "standby 0", "as"
+    try: BR['proc'].stdin.write(text + '\n'); BR['proc'].stdin.flush(); return True
+    except (OSError, ValueError, AttributeError): return False
+
+def _key(k, down):      # caller holds BR['kl']
+    ui = BR['ui']
+    if ui is None: return
+    try: ui.write(BR['ec'].EV_KEY, k, 1 if down else 0); ui.syn()
+    except OSError: pass
+    BR['down'] = k if down else None
+
+def bridge_key(code, pressed):
+    name = CEC_KEYS.get(code)
+    if not name: return
+    k = getattr(BR['ec'], name)
+    with BR['kl']:
+        if pressed:
+            BR['seen'] = time.time()
+            if BR['down'] == k: return                      # the TV repeats "pressed" while a button is held: the compositor repeats the key itself
+            if BR['down'] is not None: _key(BR['down'], False)
+            _key(k, True)
+        elif BR['down'] == k: _key(k, False)
+
+def _bridge_read(p, ready, done):
+    for line in p.stdout:
+        line = line.strip(); m = re.match(r'key (pressed|released): .*\(([0-9a-fA-F]+)\)', line)
+        if m:
+            bridge_key(int(m[2], 16), m[1] == 'pressed')
+            if m[1] == 'pressed': log('cec: remote ' + line)
+        elif line:
+            if 'waiting for input' in line: ready.set()
+            log('cec:', line[:200])
+    done.set()                                      # cec-client's output ended: it exited
+    with BR['kl']:
+        if BR['down'] is not None: _key(BR['down'], False)
+
+def _bridge_watchdog(p):   # a lost "released" must never leave a key stuck down
+    while p.poll() is None:
+        time.sleep(.1)
+        with BR['kl']:
+            if BR['down'] is not None and time.time() - BR['seen'] > .6: _key(BR['down'], False)
+
+def bridge_start():     # True = FlipOS owns CEC (remote works through the virtual keyboard); False = Kodi must use CEC itself
+    if rd(CEC_MODE, 'bridge') != 'bridge': return False
+    if bridge_alive(): return True
+    d = cec_dev()
+    if not d: log('cec: no CEC adapter on a connected port'); return False
+    ready, done = threading.Event(), threading.Event()
+    with cec_lock:      # waits for a running one-shot cec-client to finish
+        bridge_stop()
+        try: ui, ec = make_uinput()
+        except Exception as e: log('cec: cannot create the virtual keyboard (' + repr(e) + ') - Kodi uses CEC itself'); return False
+        try: p = subprocess.Popen([CEC_BIN, '-d', '1', '-t', 'p', '-o', 'FlipOS', d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError as e: ui.close(); log('cec: cec-client failed to start:', repr(e)); return False
+        BR.update(proc=p, ui=ui, ec=ec, down=None, want=True, last=time.time())
+        try: open(CEC_FLAG, 'w').write('1')                 # flipos-cec-perm: adapters root-only so Kodi leaves CEC alone
+        except OSError: pass
+        for f, a in ((_bridge_read, (p, ready, done)), (_bridge_watchdog, (p,))): threading.Thread(target=f, args=a, daemon=True).start()
+    t0 = time.time()
+    while time.time() - t0 < 15 and not done.is_set():
+        if ready.wait(.5) or time.time() - t0 > 8: break    # cec-client prints "waiting for input" when it is connected to the adapter
+    if done.is_set() or p.poll() is not None: log('cec: cec-client exited right away - Kodi uses CEC itself'); bridge_stop(); return False
+    log('cec: remote bridge running on', d); bridge_cmd('on 0'); bridge_cmd('as')   # wake the TV and select this input
+    return True
+
+def bridge_stop():
+    BR['want'] = False; p = BR['proc']; BR['proc'] = None
+    try: os.remove(CEC_FLAG)
+    except OSError: pass
+    if p and p.poll() is None:
+        try: p.stdin.write('q\n'); p.stdin.flush()
+        except (OSError, ValueError): pass
+        try: p.wait(3)
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
+    with BR['kl']:
+        if BR['down'] is not None: _key(BR['down'], False)
+        ui = BR['ui']; BR['ui'] = None
+    if ui:
+        try: ui.close()
+        except OSError: pass
+
 def cec(cmd):
     with cec_lock:
+        if bridge_alive(): return 'sent' if bridge_cmd(cmd) else None   # the bridge owns the adapter
         # a second CEC client (cec-client) next to Kodi takes the adapter away from it: Kodi's CEC then fails to start and the TV remote
         # stops controlling Kodi (only the touch screen works). So never touch CEC while Kodi runs.
         if kodi_active(): return None
         d = cec_dev()
-        return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+        return sh([CEC_BIN, '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
 
 def tv_wake():  # wake the TV and make the Pi the active source (desktop: afterwards; Kodi: BEFORE Kodi starts - Kodi then owns CEC)
     cec('on 0'); cec('as')
@@ -268,7 +373,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
     if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
     log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
-    wake_cancel()
+    wake_cancel(); bridge_stop()
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
@@ -276,7 +381,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
     if not want: return True
     if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
-    if want == 'flipos-kodi': tv_wake()                                              # wake the TV BEFORE Kodi starts: from then on only Kodi talks CEC
+    if want == 'flipos-kodi' and not bridge_start(): tv_wake()                       # CEC: the bridge (TV remote -> Kodi) or, if it cannot start, wake the TV now and let Kodi use CEC itself
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
         with (cec_lock if want == 'flipos-kodi' else contextlib.nullcontext()):      # no stray cec-client may grab the adapter while Kodi opens it
@@ -311,6 +416,7 @@ def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> sto
             if c and not prev_c: set_fix_window()
             prev_c = c; prev_eff = eff
             if time.time() < HDMI_FIX_UNTIL: hdmi_mode_fix()   # no-op unless the size is not the monitor's preferred one
+            if BR['want'] and not bridge_alive() and time.time() - BR['last'] > 10: log('cec: bridge stopped, restarting'); bridge_start()
             cur = (eff, rd(HDMI_MODE, 'desktop'))
             force = hdmi_force.is_set(); hdmi_force.clear()
             if force or cur != last:
@@ -346,7 +452,7 @@ def sdr(d):  # play SDR audio on the Pi itself (HDMI audio / USB sound card)
                                   + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             ap = subprocess.Popen(['aplay', '-q', '-r', '48000', '-f', 'S16_LE', '-t', 'raw', '-c', '1', '-'], stdin=rf.stdout)
         except FileNotFoundError: return 'rtl-sdr / alsa-utils not installed'
-        rf.stdout.close(); sdr_procs[:] = [rf, ap]
+        rf.stdout.close(); sdr_procs[:] = [rf, ap]; sdr_info.update(freq=f, mode=m, via='Pi audio')
     return f'Playing {f} MHz {m}'
 
 def media(d):
@@ -356,6 +462,7 @@ def media(d):
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
     cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
     if not cmd: return 'bad request'
+    if bridge_alive(): return 'sent' if bridge_cmd(cmd) else 'CEC bridge is not answering'
     if kodi_active():   # Kodi has the CEC adapter: ask Kodi, never open a second CEC client next to it
         r = sh(['kodi-send', '--action=' + {'tv_on': 'CECActivateSource', 'tv_active': 'CECActivateSource', 'tv_off': 'CECStandby'}[a]], 10)
         if 'not installed' in r: return 'Kodi owns the CEC port. Use the TV remote / Kodi for this (sudo apt install kodi-eventclients-kodi-send lets this menu do it too)'
@@ -363,7 +470,18 @@ def media(d):
     return cec(cmd) or 'sent'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
+FOX = {'starts': [], 'end': 0.0}
+def fox_state():   # scanning = one scan lately; hunting = the screen keeps rescanning (a signal is being tracked)
+    now = time.time(); FOX['starts'] = st = [t for t in FOX['starts'] if now - t < 20]
+    if not st and now - FOX['end'] > 12: return {'on': False}
+    return {'on': True, 'mode': 'hunting' if len(st) >= 2 else 'scanning'}
+
 def fox(q):
+    FOX['starts'].append(time.time())
+    try: return _fox(q)
+    finally: FOX['end'] = time.time()
+
+def _fox(q):
     ifs = [i for i in re.findall(r'Interface (\w+)', sh(['iw', 'dev'])) if not i.startswith('ap')]
     i = (q.get('iface') or [''])[0] or (ifs[-1] if ifs else 'wlan0')
     if not ARG.match(i): return {'aps': []}
@@ -372,6 +490,8 @@ def fox(q):
         m, s, n = re.match(r'([0-9a-f:]{17})', b), re.search(r'signal: (-?[\d.]+)', b), re.search(r'SSID: (.*)', b)
         if m and s: aps.append({'bssid': m[1], 'ssid': n[1] if n else '', 'rssi': round(float(s[1]))})
     return {'iface': i, 'aps': aps}
+
+def activity(): return {'sdr': sdr_state(), 'fox': fox_state()}   # cheap: polled by the web page every 2 s
 
 # ---- Passive attack sensor: listens (never transmits) for ARP spoofing, port scans, SYN floods, rogue DHCP, new hosts
 sens = dict(run=False, iface='', alerts=[], arp={}, scans={}, dhcp=set(), me_ips=[], last={})
@@ -467,6 +587,7 @@ class H(BaseHTTPRequestHandler):
             if u.path == '/sdr/stream.mp3': return stream_sdr(self, q)
             if u.path == '/api/status': return self.js(status())
             if u.path == '/api/fox': return self.js(fox(q))
+            if u.path == '/api/activity': return self.js(activity())
             if u.path == '/api/sensor': return self.js(sensor_status())
             if u.path == '/api/frame':
                 try:

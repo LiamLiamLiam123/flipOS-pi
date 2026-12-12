@@ -76,6 +76,8 @@ SUBSYSTEM=="input", KERNEL=="mouse*", ATTRS{name}=="*ADS7846*", ENV{ID_INPUT}=""
 U
 rm -f /etc/udev/rules.d/90-flipos-ignore-touch.rules
 udevadm control --reload-rules 2>/dev/null || true
+# virtual keyboard for the TV remote (CEC) in Kodi
+echo uinput > /etc/modules-load.d/flipos-uinput.conf; modprobe uinput 2>/dev/null || true
 udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
 mkdir -p /etc/X11/xorg.conf.d      # touching the small screen must not move the desktop's mouse pointer on HDMI
 cat > /etc/X11/xorg.conf.d/90-flipos-ignore-touch.conf <<'U'
@@ -132,6 +134,8 @@ cat > /usr/local/bin/flipos-cec-perm <<'U'
 # so Kodi finds no TV and the TV remote does not control it. Only the adapter of a connected HDMI port stays available to Kodi.
 # (FlipOS itself never opens a CEC adapter while Kodi runs: a second CEC client would take it away from Kodi.)
 DRM=${FLIPOS_DRM:-/sys/class/drm}; DEVS=${FLIPOS_DEV:-/dev}
+# FlipOS' own CEC bridge is running (TV remote -> Kodi through a virtual keyboard): it owns CEC, Kodi must not open any adapter
+if [ -e "${FLIPOS_CEC_FLAG:-/run/flipos-cec-bridge}" ]; then for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] && chmod 600 "$d"; done; exit 0; fi
 n=0
 for pair in HDMI-A-1:cec0 HDMI-A-2:cec1; do
   c=${pair%%:*}; [ -e "$DEVS/${pair#*:}" ] && grep -qx connected "$DRM"/card*-"$c"/status 2>/dev/null && n=$((n+1))

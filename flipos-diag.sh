@@ -4,11 +4,12 @@
 OUT="${SUDO_USER:+/home/$SUDO_USER}"; OUT="${OUT:-$HOME}/flipos-diag.txt"
 BOOT=/boot/firmware; [ -d "$BOOT" ] || BOOT=/boot
 {
-echo "## versions (want 2026-12-12a twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
+echo "## versions (want 2026-12-12b twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
 echo "## os / kernel"; . /etc/os-release; echo "$PRETTY_NAME  $(uname -r)"; tr -d '\0' </proc/device-tree/model 2>/dev/null; echo
 echo "## framebuffers"; for f in /sys/class/graphics/fb[0-9]*; do [ -e "$f/name" ] && echo "$(basename $f) $(cat $f/name) $(cat $f/virtual_size)"; done
 echo "## HDMI modes / EDID (first mode = the monitor's preferred one)"; for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo "$d: edid bytes=$(wc -c < $d/edid)"; head -4 $d/modes; }; done; DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 xrandr 2>&1 | head -12
 echo "## Kodi log (screen size + CEC)"; for k in /home/*/.kodi/temp/kodi.log; do [ -f "$k" ] && { echo "--- $k"; grep -iE "resolution|screen mode|cec|adapter" "$k" | head -25; }; done; ls -l /dev/cec* 2>&1; echo "who has CEC open (Kodi only, while it runs):"; fuser -v /dev/cec* 2>&1 | head -6; echo "kodi-send: $(command -v kodi-send || echo missing)"
+echo "cec mode: $(cat /etc/flipos/cec.mode 2>/dev/null || echo bridge) | uinput: $(ls /dev/uinput 2>&1)"; echo "CEC bridge log (TV remote presses show as: cec: remote key pressed ...):"; journalctl -u flipos-daemon -b --no-pager 2>/dev/null | grep "cec:" | tail -15
 echo "## HDMI default at boot: $(cat /etc/flipos/hdmi.boot 2>&1)   current: $(cat /etc/flipos/hdmi.mode 2>&1)"
 echo "## HDMI size settings"; echo "boot video options: $(grep -o 'video=[^ ]*' /proc/cmdline | tr '\n' ' ')"; echo "overscan setting: $(cat /etc/flipos/hdmi.overscan 2>&1)"; ls /etc/udev/rules.d/90-flipos-ignore-touch.rules 2>&1
 echo "## HDMI size memory"; echo "your size: $(cat /etc/flipos/hdmi.res 2>&1)   remembered: $(cat /etc/flipos/hdmi.res.learned 2>&1)"

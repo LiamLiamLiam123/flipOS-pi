@@ -21,7 +21,7 @@ Flipper One–style UI (orange backlight, black pixel text, five soft keys); plu
 | Fox Hunt | find a WiFi access point by signal strength |
 | Power Meter | estimated watts from the Pi 5 PMIC, temperature, load |
 
-The same screen is also served as a **web page** (`http://flipos.local:8080`) with on-screen keys, a D-pad and keyboard support.
+The same screen is also served as a **web page** (`http://flipos.local:8080`) with on-screen keys, a D-pad and keyboard support. A status strip above the screen lights up while the **SDR is playing** (frequency and mode) and while a **Fox Hunt** is running (*scanning* = one scan, *hunting* = tracking a signal); the same data is at `/api/activity` and inside `/api/status`.
 
 ## Hardware
 
@@ -117,7 +117,9 @@ sudo bash flipos-diag.sh | head -5     # first lines show the installed version;
 - **WiFi Router:** leave *Uplink SSID* empty to use the WiFi the Pi is already on. Choose *Downstream*: `eth0 LAN` or `WiFi AP` (needs an AP password of 8+ characters). Press Run on *Router* to start/stop.
 - **SDR Radio:** plug in an RTL-SDR with an antenna; Run plays. Audio goes to the Pi's default output.
 - **Attack Sensor:** Run on *Sensor* to start. It sees broadcast traffic and traffic to or through the Pi, so it is most useful while the Pi is acting as your router.
-- **Kodi:** FlipOS ends Kodi directly when switching (a normal quit makes Kodi tell the TV to power off over CEC). Kodi keeps its CEC remote control: **while Kodi runs it is the only program that talks CEC** (a second CEC client would take the adapter away from Kodi and the TV remote would stop working). FlipOS wakes the TV and selects the input *before* it starts Kodi; on the desktop it does so right after it comes up. While Kodi runs, the *TV on / standby / active source* menu entries are passed to Kodi (needs `kodi-eventclients-kodi-send`, installed by `install.sh` when available).
+- **Kodi:** FlipOS ends Kodi directly when switching (a normal quit makes Kodi tell the TV to power off over CEC). **TV remote in Kodi:** while Kodi runs, FlipOS itself owns the CEC adapter (`cec-client`) and types the remote's buttons through a virtual keyboard ("FlipOS CEC remote"), so the remote works even when Kodi's own CEC does not. Arrows/OK/Back(exit)/Home(root menu)/Context(setup menu)/Info/play/pause/stop/rewind/forward/number keys are mapped to Kodi's default keyboard keys. Seeing what the TV sends: `sudo journalctl -u flipos-daemon -b --no-pager | grep "cec:"` (a line `cec: remote key pressed: select (0)` per button press). To let Kodi use CEC itself instead: `echo kodi | sudo tee /etc/flipos/cec.mode` and restart the daemon (`sudo systemctl restart flipos-daemon`). If the virtual keyboard cannot be created, FlipOS falls back to Kodi's own CEC automatically.
+
+Either way **only one program talks CEC at a time** (a second CEC client would take the adapter away from Kodi and the TV remote would stop working). FlipOS wakes the TV and selects the input *before* it starts Kodi; on the desktop it does so right after it comes up. While Kodi runs, the *TV on / standby / active source* menu entries are passed to Kodi (needs `kodi-eventclients-kodi-send`, installed by `install.sh` when available).
 - **Plex:** installed but not started at boot; *HDMI / Media → Start Plex server*, then browse to `http://flipos.local:32400/web`.
 
 ## Files and configuration
@@ -127,6 +129,7 @@ sudo bash flipos-diag.sh | head -5     # first lines show the installed version;
 | `/etc/flipos/display.json` | screen driver, size, rotation, pins, touch, optional font (`font_file`, `font_size`), framebuffer (`"fb": "auto"`, `"off"` forces raw SPI) |
 | `/etc/flipos/hdmi.mode` | `desktop`, `kodi` or `off` — what HDMI shows right now (changed from *HDMI / Media*) |
 | `/etc/flipos/hdmi.boot` | what HDMI shows after every boot (default `desktop`; set `kodi` to boot into Kodi). Picking Kodi in *HDMI / Media* lasts until the next reboot |
+| `/etc/flipos/cec.mode` | `bridge` (default: FlipOS owns CEC and the TV remote types into Kodi) or `kodi` (Kodi uses CEC itself) |
 | `/etc/flipos/token` | web page access token |
 | `/etc/flipos/ui.json` | saved app settings (router, SDR) |
 | `/etc/flipos/touch.json` | touch calibration (made on first start; redo from *System → Calibrate touch*) |
