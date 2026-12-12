@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06s'
+VERSION = '2026-12-06t'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -263,7 +263,9 @@ def _hdmi_apply(force=False):
         if attempt == 0: sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)   # did not come up: one more try; the last attempt is left running
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
-    sh(['systemctl', 'is-system-running', '--wait'], 90)   # at boot: let the system finish starting first
+    for _ in range(40):                                    # at boot: wait only for what the desktop needs (logins allowed, graphics up) - NOT for the whole
+        if all(l == 'active' for l in sh(['systemctl', 'is-active', 'systemd-logind', 'systemd-user-sessions']).split()) and glob.glob('/dev/dri/card*'): break
+        time.sleep(1)                                      # system (a slow network wait-online can keep it "starting" for 60-90 s and the screen stayed black)
     last = None; off = 0; prev_eff = False; prev_c = False
     while True:
         c = hdmi_connected(); off = 0 if c else off + 1
