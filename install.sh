@@ -13,7 +13,7 @@ apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl
 
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
-for p in lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
+for p in lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium kodi-eventclients-kodi-send; do
   if apt-cache policy "$p" 2>/dev/null | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
 for p in $OPT; do apt-get install -y "$p" || echo "WARNING: $p failed to install"; done
@@ -69,9 +69,10 @@ grep -q '^dtparam=spi=on' "$CT" || echo 'dtparam=spi=on' >> "$CT"
 # The small screen's touch belongs to FlipOS only: hide it from Kodi (cage/libinput) and the desktop, which would treat it as a mouse
 cat > /etc/udev/rules.d/99-flipos-ignore-touch.rules <<'U'
 # The small screen's touch device belongs to FlipOS only. Move it to a seat of its own and hide it from libinput, so the desktop (X11)
-# and Kodi (cage/wlroots) never see it as a mouse. FlipOS reads /dev/input directly, so it is not affected.
-SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*ADS7846*", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_INPUT}="", ENV{ID_INPUT_TOUCHSCREEN}="", ENV{ID_INPUT_MOUSE}="", ENV{ID_SEAT}="flipos-touch", TAG-="seat", TAG-="uaccess"
-SUBSYSTEM=="input", KERNEL=="mouse*", ATTRS{name}=="*ADS7846*", ENV{ID_INPUT}="", ENV{ID_SEAT}="flipos-touch", TAG-="seat"
+# and Kodi (cage/wlroots) never see it as a mouse. The node is root-only too (the Kodi user is in group 'input'). FlipOS runs as root and reads
+# /dev/input directly, so it is not affected.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*ADS7846*", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_INPUT}="", ENV{ID_INPUT_TOUCHSCREEN}="", ENV{ID_INPUT_MOUSE}="", ENV{ID_SEAT}="flipos-touch", TAG-="seat", TAG-="uaccess", OWNER="root", GROUP="root", MODE="0600"
+SUBSYSTEM=="input", KERNEL=="mouse*", ATTRS{name}=="*ADS7846*", ENV{ID_INPUT}="", ENV{ID_SEAT}="flipos-touch", TAG-="seat", TAG-="uaccess", OWNER="root", GROUP="root", MODE="0600"
 U
 rm -f /etc/udev/rules.d/90-flipos-ignore-touch.rules
 udevadm control --reload-rules 2>/dev/null || true
@@ -128,10 +129,17 @@ chmod +x /usr/local/bin/flipos-kodi-stop
 cat > /usr/local/bin/flipos-cec-perm <<'U'
 #!/bin/sh
 # Kodi uses the first CEC adapter it can open. On the Pi 5 that is /dev/cec0 (HDMI-A-1) even when the TV is on HDMI-A-2 (/dev/cec1),
-# so Kodi finds no TV. Only the adapter of a connected HDMI port stays available to Kodi.
-for pair in HDMI-A-1:/dev/cec0 HDMI-A-2:/dev/cec1; do
-  c=${pair%%:*}; d=${pair#*:}; [ -e "$d" ] || continue
-  if grep -qx connected /sys/class/drm/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; else chmod 600 "$d"; fi
+# so Kodi finds no TV and the TV remote does not control it. Only the adapter of a connected HDMI port stays available to Kodi.
+# (FlipOS itself never opens a CEC adapter while Kodi runs: a second CEC client would take it away from Kodi.)
+DRM=${FLIPOS_DRM:-/sys/class/drm}; DEVS=${FLIPOS_DEV:-/dev}
+n=0
+for pair in HDMI-A-1:cec0 HDMI-A-2:cec1; do
+  c=${pair%%:*}; [ -e "$DEVS/${pair#*:}" ] && grep -qx connected "$DRM"/card*-"$c"/status 2>/dev/null && n=$((n+1))
+done
+for pair in HDMI-A-1:cec0 HDMI-A-2:cec1; do
+  c=${pair%%:*}; d=$DEVS/${pair#*:}; [ -e "$d" ] || continue
+  # no port reports a monitor (yet): leave every adapter usable rather than hiding the right one from Kodi
+  if [ "$n" = 0 ] || grep -qx connected "$DRM"/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; else chmod 600 "$d"; fi
 done
 exit 0
 U

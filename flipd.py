@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
-import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-06t'
+import contextlib, glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
+VERSION = '2026-12-12a'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -130,20 +130,36 @@ def hdmi_connected():
     return any(rd(p) == 'connected' for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'))
 
 hdmi_lock = threading.Lock(); hdmi_force = threading.Event()
-def hdmi_apply(force=False):
-    with hdmi_lock: _hdmi_apply(force)
-
 def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
     for conn, dev in (('HDMI-A-1', '/dev/cec0'), ('HDMI-A-2', '/dev/cec1')):
         if os.path.exists(dev) and any(rd(p) == 'connected' for p in glob.glob(f'/sys/class/drm/card*-{conn}/status')): return dev
     return None
 
-def cec(cmd):
-    d = cec_dev()
-    return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+cec_lock = threading.Lock(); WAKE = None
+def log(*a): print('hdmi:', *a, flush=True)   # shows in: journalctl -u flipos-daemon
 
-def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
+def kodi_active():  # Kodi owns the CEC adapter while it runs (its TV-remote control) - nothing else may open it then
+    return sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating')
+
+def cec(cmd):
+    with cec_lock:
+        # a second CEC client (cec-client) next to Kodi takes the adapter away from it: Kodi's CEC then fails to start and the TV remote
+        # stops controlling Kodi (only the touch screen works). So never touch CEC while Kodi runs.
+        if kodi_active(): return None
+        d = cec_dev()
+        return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+
+def tv_wake():  # wake the TV and make the Pi the active source (desktop: afterwards; Kodi: BEFORE Kodi starts - Kodi then owns CEC)
     cec('on 0'); cec('as')
+
+def wake_later(delay):
+    global WAKE
+    if WAKE: WAKE.cancel()
+    WAKE = threading.Timer(delay, tv_wake); WAKE.daemon = True; WAKE.start()
+
+def wake_cancel():
+    global WAKE
+    if WAKE: WAKE.cancel(); WAKE = None
 
 OVS_DONE = {}
 def set_fix_window():
@@ -240,48 +256,73 @@ def hdmi_up(unit):  # is the picture really there, not just a running service? (
     p = sh(['pgrep', UP[unit]]).split()
     return bool(p) and p[0].isdigit()
 
-def _hdmi_apply(force=False):
+WAIT_UP = {'lightdm': 90, 'flipos-kodi': 45}   # seconds a slow start may take before it counts as failed (at boot the SD card is busy)
+
+def hdmi_apply(force=False):
+    with hdmi_lock: return _hdmi_apply(force)
+
+def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or needs nothing), False when the desktop/Kodi did not come up
     mode = rd(HDMI_MODE, 'desktop')
     want = None if (not hdmi_connected() or mode == 'off') else ('flipos-kodi' if mode == 'kodi' else 'lightdm')
     act = lambda u: sh(['systemctl', 'is-active', u])
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
-    if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return   # already showing exactly this: never touch a working screen
+    if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
+    log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
+    wake_cancel()
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
         time.sleep(.5)
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
+    if not want: return True
+    if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
+    if want == 'flipos-kodi': tv_wake()                                              # wake the TV BEFORE Kodi starts: from then on only Kodi talks CEC
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
-        if not want: return
-        sh(['systemctl', 'reset-failed', want]); sh(['systemctl', 'start', want], 40)
-        for _ in range(40):                                                          # up to ~20 s for the picture to appear
-            time.sleep(.5)
-            if act(want) == 'active' and hdmi_up(want):
-                threading.Timer(2, tv_wake).start()                                  # wake the TV and select this input
-                if want == 'lightdm': set_fix_window()
-                return
-        if attempt == 0: sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)   # did not come up: one more try; the last attempt is left running
+        sh(['systemctl', 'reset-failed', want])
+        with (cec_lock if want == 'flipos-kodi' else contextlib.nullcontext()):      # no stray cec-client may grab the adapter while Kodi opens it
+            sh(['systemctl', 'start', want], 40)
+        t0 = time.time()
+        while time.time() - t0 < WAIT_UP[want]:                                      # a slow start is waited for, not killed and restarted
+            time.sleep(.5); st = act(want)
+            if st == 'active' and hdmi_up(want):
+                log(f'{want} is up after {int(time.time() - t0)} s')
+                if want == 'lightdm': set_fix_window(); wake_later(2)               # wake the TV and select this input (Kodi did that before it started)
+                return True
+            if st in ('failed', 'inactive'): break                                   # it died: no point waiting any longer
+        log(f'{want} did not come up (attempt {attempt + 1}, state {act(want)})')
+        if attempt == 0: sh(['systemctl', 'stop', want], 40); time.sleep(HDMI_SETTLE)   # one more try; the last attempt is left running
+    return False
 
 def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> stops
     for _ in range(40):                                    # at boot: wait only for what the desktop needs (logins allowed, graphics up) - NOT for the whole
         if all(l == 'active' for l in sh(['systemctl', 'is-active', 'systemd-logind', 'systemd-user-sessions']).split()) and glob.glob('/dev/dri/card*'): break
         time.sleep(1)                                      # system (a slow network wait-online can keep it "starting" for 60-90 s and the screen stayed black)
-    last = None; off = 0; prev_eff = False; prev_c = False
+    log('watcher started')
+    last = None; off = 0; prev_eff = False; prev_c = False; retry_at = 0; tries = 0
     while True:
-        c = hdmi_connected(); off = 0 if c else off + 1
-        eff = c or off < 3                                  # "unplugged" only after 3 polls (~6 s) without a monitor
-        if c and not prev_eff:                              # a monitor was just plugged in: let it present its size first, or the Pi picks 4:3
-            for _ in range(8):
-                if hdmi_edid_ok(): break
-                time.sleep(1.5)
-            time.sleep(2)
-        if c and not prev_c: set_fix_window()
-        prev_c = c; prev_eff = eff
-        if time.time() < HDMI_FIX_UNTIL: hdmi_mode_fix()   # no-op unless the size is not the monitor's preferred one
-        cur = (eff, rd(HDMI_MODE, 'desktop'))
-        force = hdmi_force.is_set(); hdmi_force.clear()
-        if force or cur != last: last = cur; hdmi_apply(force)
-        hdmi_force.wait(2)
+        try:                                               # this thread must never die: if it did, HDMI would stay black until the next restart
+            c = hdmi_connected(); off = 0 if c else off + 1
+            eff = c or off < 3                              # "unplugged" only after 3 polls (~6 s) without a monitor
+            if c and not prev_eff:                          # a monitor was just plugged in: let it present its size first, or the Pi picks 4:3
+                for _ in range(8):
+                    if hdmi_edid_ok(): break
+                    time.sleep(1.5)
+                time.sleep(2)
+            if c and not prev_c: set_fix_window()
+            prev_c = c; prev_eff = eff
+            if time.time() < HDMI_FIX_UNTIL: hdmi_mode_fix()   # no-op unless the size is not the monitor's preferred one
+            cur = (eff, rd(HDMI_MODE, 'desktop'))
+            force = hdmi_force.is_set(); hdmi_force.clear()
+            if force or cur != last:
+                last = cur; tries = 0
+                retry_at = 0 if hdmi_apply(force) else time.time() + 20
+            elif retry_at and time.time() >= retry_at:      # the desktop/Kodi did not come up (slow or failed boot): try again, a working screen is left alone
+                tries += 1; ok = hdmi_apply(True)
+                retry_at = 0 if (ok or tries >= 4) else time.time() + 20 * (tries + 1)
+                log(f'retry {tries}: {"up" if ok else "still not up"}')
+            hdmi_force.wait(2)
+        except Exception as e:
+            log('watcher error:', repr(e)); time.sleep(2)
 
 def hdmi(d):
     m = d.get('mode')
@@ -314,7 +355,12 @@ def media(d):
     if a == 'plex': return sh(['systemctl', 'start', 'plexmediaserver']) or 'Plex server up: port 32400 /web'
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
     cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
-    return (cec(cmd) or 'sent') if cmd else 'bad request'
+    if not cmd: return 'bad request'
+    if kodi_active():   # Kodi has the CEC adapter: ask Kodi, never open a second CEC client next to it
+        r = sh(['kodi-send', '--action=' + {'tv_on': 'CECActivateSource', 'tv_active': 'CECActivateSource', 'tv_off': 'CECStandby'}[a]], 10)
+        if 'not installed' in r: return 'Kodi owns the CEC port. Use the TV remote / Kodi for this (sudo apt install kodi-eventclients-kodi-send lets this menu do it too)'
+        return 'asked Kodi to do it (CEC)'
+    return cec(cmd) or 'sent'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
 def fox(q):
