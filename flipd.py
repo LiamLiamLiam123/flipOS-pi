@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-13c'
+VERSION = '2026-12-13d'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -292,9 +292,15 @@ def hdmi_connected():
     return any(rd(p) == 'connected' for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'))
 
 hdmi_lock = threading.Lock(); hdmi_force = threading.Event()
-def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
-    for conn, dev in (('HDMI-A-1', '/dev/cec0'), ('HDMI-A-2', '/dev/cec1')):
-        if os.path.exists(dev) and any(rd(p) == 'connected' for p in glob.glob(f'/sys/class/drm/card*-{conn}/status')): return dev
+def cec_port(dev):  # which HDMI connector a /dev/cecN belongs to, read from sysfs (the numbering can differ from the port order)
+    p = os.path.realpath(f'/sys/class/cec/{os.path.basename(dev)}/device')
+    if '701400' in p or 'hdmi0' in p or 'hdmi@0' in p: return 'HDMI-A-1'
+    if '706400' in p or 'hdmi1' in p: return 'HDMI-A-2'
+    return 'HDMI-A-1' if dev.endswith('cec0') else 'HDMI-A-2'
+
+def cec_dev():  # the CEC adapter of the HDMI port that has a TV/monitor connected
+    for dev in sorted(glob.glob('/dev/cec[0-9]*')):
+        if any(rd(p) == 'connected' for p in glob.glob(f'/sys/class/drm/card*-{cec_port(dev)}/status')): return dev
     return None
 
 WAKE = None
@@ -312,8 +318,15 @@ def kodi_cec_dev():  # the /dev/cecN that Kodi really has open right now (None =
         except OSError: pass
     return None
 
-def kodi_cec_log():  # what Kodi itself wrote about CEC (empty = it never even tried: libcec missing / CEC off in Kodi)
-    for k in glob.glob('/home/*/.kodi/temp/kodi.log'):
+KODI_LOG_GLOB = '/home/*/.kodi/temp/kodi.log'
+CEC_ERR = re.compile(r'could not opening a connection to the CEC adapter|libCEC couldn.t|could not initialise libCEC', re.I)
+def kodi_cec_errors():  # how many times Kodi has logged "could not open a connection to the CEC adapter" since it started (it retries every ~20 s)
+    n = 0
+    for k in glob.glob(KODI_LOG_GLOB): n += sum(1 for l in rd(k).splitlines() if CEC_ERR.search(l))
+    return n
+
+def kodi_cec_log():  # what Kodi itself wrote about CEC
+    for k in glob.glob(KODI_LOG_GLOB):
         l = [x.split(' ', 3)[-1][:140] for x in rd(k).splitlines() if re.search(r'cec', x, re.I)]
         if l: return ' | '.join(l[-3:])
     return ''
@@ -321,29 +334,38 @@ def kodi_cec_log():  # what Kodi itself wrote about CEC (empty = it never even t
 def cec_guard_start():
     CEC['gen'] += 1; threading.Thread(target=cec_guard, args=(CEC['gen'],), daemon=True).start()
 
-def cec_guard(gen):  # after Kodi starts: it must open the CEC adapter within 60 s. If not, SAY SO (journal + web page) and retry Kodi once
+def cec_guard(gen):  # watches Kodi's log: failed = Kodi keeps logging that it cannot open the adapter; ok = it opened it and stopped complaining
     CEC.update(state='waiting', detail='waiting for Kodi to open the CEC adapter')
-    for _ in range(60):
-        time.sleep(1)
+    seen, last_err, t0, started = kodi_cec_errors(), 0.0, time.time(), False
+    while True:
+        time.sleep(4)
         if CEC['gen'] != gen: return
         if not kodi_running(): CEC.update(state='idle', detail=''); return
-        d = kodi_cec_dev()
-        if d: CEC.update(state='ok', detail=f'Kodi is connected to {d}'); log('Kodi CEC ok:', d); return
-    why = kodi_cec_log() or 'Kodi wrote nothing about CEC (libcec missing, or CEC switched off in Kodi: Settings > System > Input > Peripherals)'
-    log('KODI DID NOT CONNECT TO CEC:', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE (/dev/cec* missing)')
-    CEC.update(state='failed', detail=why[:200] + ' - run: sudo flipos-cec')   # status only: this never restarts or touches Kodi
+        n = kodi_cec_errors()
+        if n > seen:
+            seen = n; last_err = time.time()
+            why = kodi_cec_log() or 'Kodi cannot open the CEC adapter'
+            CEC.update(state='failed', detail='Kodi: could not open a connection to the CEC adapter ' + str(n) + 'x (' + why[:140] + ') - run: sudo flipos-cec')
+            log('KODI CANNOT OPEN THE CEC ADAPTER (' + str(n) + 'x):', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE')
+        elif CEC['state'] != 'failed' and kodi_cec_dev() and time.time() - t0 > 25: CEC.update(state='ok', detail='Kodi has ' + kodi_cec_dev() + ' open and logs no CEC errors'); started = True
+        elif CEC['state'] == 'failed' and time.time() - last_err > 45: CEC.update(state='ok', detail='Kodi connected (no CEC errors for 45 s)')
+        elif CEC['state'] == 'waiting' and time.time() - t0 > 90 and not kodi_cec_dev(): CEC.update(state='failed', detail='Kodi never opened a CEC adapter - run: sudo flipos-cec')
 
 def kodi_running():  # only used for the CEC status pill
     if sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating', 'deactivating'): return True
     p = sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin']).split()
     return bool(p) and p[0].isdigit()
 
-def cec(cmd):
+def cec_free(): sh(['pkill', '-x', 'cec-client'])       # a leftover cec-client would keep Kodi from opening the adapter
+
+def cec(*cmds):
+    if kodi_running(): return None                        # Kodi owns the adapter: a second CEC client makes Kodi's \"could not open a connection to the CEC adapter\"
     d = cec_dev()
-    return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+    if len(cmds) == 1: return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmds[0])
+    return sh(['cec-client', '-d', '1', '-t', 'p', '-o', 'FlipOS'] + ([d] if d else []), 30, '\n'.join(cmds) + '\nq\n')
 
 def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
-    cec('on 0'); cec('as')
+    cec('on 0', 'as')
 
 def wake_later(delay):
     global WAKE
@@ -469,6 +491,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
     if not want: return True
     if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
+    if want == 'flipos-kodi': cec_free(); tv_wake()                                  # wake the TV + select this input BEFORE Kodi starts; from then on only Kodi talks CEC
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
         sh(['systemctl', 'start', want], 40)
@@ -478,7 +501,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
             if st == 'active' and hdmi_up(want):
                 log(f'{want} is up after {int(time.time() - t0)} s')
                 if want == 'flipos-kodi': cec_guard_start()
-                wake_later(2)                                                       # wake the TV and select this input
+                if want == 'lightdm': wake_later(2)                                # desktop: wake the TV afterwards. With Kodi it is done BEFORE Kodi starts (below)
                 if want == 'lightdm': set_fix_window()
                 return True
             if st in ('failed', 'inactive'): break                                   # it died: no point waiting any longer
@@ -534,6 +557,7 @@ def media(d):
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
     cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
     if not cmd: return 'bad request'
+    if kodi_running(): return 'Kodi is on HDMI and controls the TV itself over CEC (use the TV remote). Switch HDMI to Desktop or Off to use these buttons.'
     return cec(cmd) or 'sent'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)

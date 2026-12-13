@@ -142,11 +142,23 @@ chmod +x /usr/local/bin/flipos-kodi-stop
 rm -f /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode /etc/udev/rules.d/99-flipos-cec.rules
 cat > /usr/local/bin/flipos-cec-perm <<'U'
 #!/bin/sh
-# Kodi uses the first CEC adapter it can open. On the Pi 5 that is /dev/cec0 (HDMI-A-1) even when the TV is on HDMI-A-2 (/dev/cec1),
-# so Kodi finds no TV. Only the adapter of a connected HDMI port stays available to Kodi.
-for pair in HDMI-A-1:/dev/cec0 HDMI-A-2:/dev/cec1; do
-  c=${pair%%:*}; d=${pair#*:}; [ -e "$d" ] || continue
-  if grep -qx connected /sys/class/drm/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; else chmod 600 "$d"; fi
+# Kodi uses the first CEC adapter it can open. On the Pi 5 there is one adapter per HDMI port, and the first (/dev/cec0) may belong to the port
+# WITHOUT the TV - Kodi then cannot open it ("failed to initialise"). Only the adapter of a connected HDMI port stays available to Kodi.
+# Which adapter belongs to which port is read from sysfs (not guessed from the number). If no port reports "connected", nothing is hidden.
+SYS=${FLIPOS_SYS:-/sys}; DEVS=${FLIPOS_DEV:-/dev}
+port_of() {
+  p=$(readlink -f "$SYS/class/cec/$1/device" 2>/dev/null)
+  case "$p" in *701400*|*hdmi0*|*hdmi@0*) echo HDMI-A-1;; *706400*|*hdmi1*) echo HDMI-A-2;; *) case "$1" in cec0) echo HDMI-A-1;; *) echo HDMI-A-2;; esac;; esac
+}
+conn=0
+for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
+  grep -qx connected "$SYS"/class/drm/card*-"$(port_of "${d##*/}")"/status 2>/dev/null && conn=1
+done
+for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
+  n=${d##*/}; c=$(port_of "$n")
+  if [ "$conn" = 0 ] || grep -qx connected "$SYS"/class/drm/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; st="available to Kodi"
+  else chmod 600 "$d"; st="hidden (no screen on that port)"; fi
+  logger -t flipos-cec-perm "$n = $c: $st" 2>/dev/null
 done
 exit 0
 U
