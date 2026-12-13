@@ -136,14 +136,22 @@ exit 0
 U
 chmod +x /usr/local/bin/flipos-kodi-stop
 
-# Kodi handles CEC (TV remote) itself with the adapters exactly as the system made them. An earlier FlipOS version changed /dev/cec* permissions;
-# undo that (the setting stays until reboot) and remove its leftovers.
-rm -f /usr/local/bin/flipos-cec-perm /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode
-for d in /dev/cec[0-9]*; do [ -e "$d" ] && { chgrp video "$d"; chmod 660 "$d"; }; done
-# make that permanent (Kodi runs as 'flip', group video): applies at every boot and whenever the adapter appears
-echo 'SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"' > /etc/udev/rules.d/99-flipos-cec.rules
-udevadm control --reload-rules 2>/dev/null || true
-udevadm trigger --subsystem-match=cec --action=change 2>/dev/null || true
+# CEC (restored from the 2026-12-06 version that worked): Kodi handles the TV remote itself, but it uses the first CEC adapter it can open.
+# On the Pi 5 that is /dev/cec0 (HDMI-A-1) even when the TV is on HDMI-A-2 (/dev/cec1) - Kodi then finds no TV and says nothing.
+# flipos-cec-perm runs before every Kodi start and leaves only the adapter of a connected HDMI port available to Kodi.
+rm -f /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode /etc/udev/rules.d/99-flipos-cec.rules
+cat > /usr/local/bin/flipos-cec-perm <<'U'
+#!/bin/sh
+# Kodi uses the first CEC adapter it can open. On the Pi 5 that is /dev/cec0 (HDMI-A-1) even when the TV is on HDMI-A-2 (/dev/cec1),
+# so Kodi finds no TV. Only the adapter of a connected HDMI port stays available to Kodi.
+for pair in HDMI-A-1:/dev/cec0 HDMI-A-2:/dev/cec1; do
+  c=${pair%%:*}; d=${pair#*:}; [ -e "$d" ] || continue
+  if grep -qx connected /sys/class/drm/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; else chmod 600 "$d"; fi
+done
+exit 0
+U
+chmod +x /usr/local/bin/flipos-cec-perm
+/usr/local/bin/flipos-cec-perm
 grep -qE '^\s*hdmi_ignore_cec' "${CT:-/boot/firmware/config.txt}" 2>/dev/null && echo "WARNING: config.txt has hdmi_ignore_cec*, which turns HDMI-CEC off - remove that line for the TV remote to work in Kodi"
 
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
@@ -155,6 +163,7 @@ User=flip
 PAMName=login
 TTYPath=/dev/tty7
 StandardInput=tty
+ExecStartPre=+/usr/local/bin/flipos-cec-perm
 ExecStart=/usr/bin/cage -s -- /usr/bin/kodi-standalone
 ExecStop=/usr/local/bin/flipos-kodi-stop
 KillMode=mixed

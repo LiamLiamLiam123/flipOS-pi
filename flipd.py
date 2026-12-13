@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-13b'
+VERSION = '2026-12-13c'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -91,7 +91,7 @@ def router(d):
 
 # ---- 2. SDR: rtl_fm -> (Pi speakers) + (mp3 stream to any number of browsers)
 sdr_info = {}   # what the SDR is tuned to while it plays (shown on the web page)
-SESS = {'subs': set(), 'pi': False}   # web listeners of the current SDR session (queues of mp3 chunks)
+SESS = {'subs': set(), 'pi': False, 'bytes': 0, 'ff': False}   # web listeners of the current SDR session (queues of mp3 chunks)
 RATE = 48000
 AUDIO_CFG = '/etc/flipos/audio.device'   # auto | off | pulse | an ALSA device such as plughw:CARD=Device,DEV=0
 AUDIO_LOG, SDR_LOG = '/run/flipos-audio.log', '/run/flipos-sdr.log'
@@ -144,7 +144,7 @@ def kill_sdr():
     for q in list(SESS['subs']): q.put(None)      # ends the browsers' streams
 
 def sdr_state():
-    if sdr_procs and sdr_procs[0].poll() is None and sdr_info: return dict(on=True, **sdr_info)   # a dead rtl_fm (no dongle) is not "in use"
+    if sdr_procs and sdr_procs[0].poll() is None and sdr_info: return dict(on=True, listeners=len(SESS['subs']), mp3=SESS['bytes'], **sdr_info)   # a dead rtl_fm (no dongle) is not "in use"
     return {'on': False}
 
 def sdr_pump(rf, sinks):   # one rtl_fm -> every output (Pi speakers and the mp3 encoder for the browsers)
@@ -165,6 +165,7 @@ def sdr_mp3(ff, subs):
         while True:
             c = os.read(ff.stdout.fileno(), 4096)
             if not c: break
+            SESS['bytes'] += len(c)
             for q in list(subs):
                 if q.qsize() > 300:               # slow browser: drop old audio instead of growing
                     try: q.get_nowait()
@@ -179,7 +180,7 @@ def sdr_start(f, m, pi):   # caller holds sdr_lock. Returns None, or a problem t
         rf = subprocess.Popen(['rtl_fm', '-f', f'{f}M', '-M', m, '-s', '170k' if m == 'wbfm' else '24k', '-r', '48k']
                               + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'], stdout=subprocess.PIPE, stderr=open(SDR_LOG, 'w'))
     except FileNotFoundError: return 'rtl_fm not installed (sudo apt install rtl-sdr)'
-    try: ff = subprocess.Popen(['ffmpeg', '-loglevel', 'quiet', '-f', 's16le', '-ar', str(RATE), '-ac', '1', '-i', '-', '-flush_packets', '1',
+    try: ff = subprocess.Popen(['ffmpeg', '-loglevel', 'quiet', '-fflags', 'nobuffer', '-flags', 'low_delay', '-probesize', '32', '-analyzeduration', '0', '-f', 's16le', '-ar', str(RATE), '-ac', '1', '-i', '-', '-flush_packets', '1',
                                 '-f', 'mp3', '-b:a', '64k', '-'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except FileNotFoundError: ff = None            # no ffmpeg: Pi speakers still work, the browser cannot listen
     ap, note, cmd = None, '', (audio_sink() if pi else None)
@@ -194,7 +195,7 @@ def sdr_start(f, m, pi):   # caller holds sdr_lock. Returns None, or a problem t
             if x: x.kill()
         return 'RTL-SDR did not start: ' + why + (' - is the dongle plugged in? (lsusb | grep -i rtl)' if 'usb' in why.lower() or 'device' in why.lower() or 'found' in why.lower() else '')
     if ap and ap.poll() is not None: note = 'Pi speaker output failed: ' + (tail(AUDIO_LOG) or 'sound device busy or missing'); ap = None
-    subs = SESS['subs'] = set(); SESS['pi'] = bool(ap)
+    subs = SESS['subs'] = set(); SESS.update(pi=bool(ap), bytes=0, ff=bool(ff))
     sinks = [x for x in (ff, ap) if x]
     threading.Thread(target=sdr_pump, args=(rf, sinks), daemon=True).start()
     if ff: threading.Thread(target=sdr_mp3, args=(ff, subs), daemon=True).start()
@@ -230,6 +231,11 @@ def tone(hz, ms, vol=.5):  # raw s16 mono sine burst with short fades (no clicks
     return b''.join(struct.pack('<h', int(a * min(1, i / fade, (n - i) / fade) * math.sin(2 * math.pi * hz * i / RATE))) for i in range(n))
 
 def silence(ms): return b'\0\0' * int(RATE * ms / 1000)
+
+def sdr_check():  # what the server side of the browser audio looks like (the page shows this when it hears nothing)
+    st = sdr_state()
+    return {'sdr_on': st['on'], 'ffmpeg': bool(shutil.which('ffmpeg')), 'encoder_running': SESS['ff'], 'mp3_bytes': SESS['bytes'], 'listeners': len(SESS['subs']),
+            'rtl_fm': bool(shutil.which('rtl_fm')), 'rtl_log': tail(SDR_LOG), 'version': VERSION}
 
 def audio_info():
     c = audio_sink()
@@ -294,18 +300,6 @@ def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
 WAKE = None
 def log(*a): print('hdmi:', *a, flush=True)   # shows in: journalctl -u flipos-daemon
 
-def cec_wait_ready(timeout=12):  # wait (max ~12 s) until the CEC adapter node exists and the TV has told its physical address
-    for _ in range(timeout * 2):
-        d = cec_dev()
-        if d:
-            o = sh(['cec-ctl', '-d', d], 5) if shutil.which('cec-ctl') else ''
-            if not o or 'not installed' in o: time.sleep(2); return True              # no cec-ctl: a short pause is all we can do
-            m = re.search(r'Physical Address\s*:\s*(\S+)', o)
-            if m and m[1] != 'f.f.f.f': return True
-        time.sleep(.5)
-    log('CEC adapter not ready after', timeout, 's (no TV answer on the CEC pin?) - starting Kodi anyway')
-    return False
-
 CEC = {'state': 'idle', 'detail': '', 'tries': 0, 'gen': 0}    # idle (Kodi not running) | waiting | ok | failed  - shown on the web page + in /api/activity
 def kodi_cec_dev():  # the /dev/cecN that Kodi really has open right now (None = Kodi never connected to a CEC adapter)
     for pid in sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin|kodi']).split():
@@ -324,8 +318,7 @@ def kodi_cec_log():  # what Kodi itself wrote about CEC (empty = it never even t
         if l: return ' | '.join(l[-3:])
     return ''
 
-def cec_guard_start(reset=True):
-    if reset: CEC['tries'] = 0
+def cec_guard_start():
     CEC['gen'] += 1; threading.Thread(target=cec_guard, args=(CEC['gen'],), daemon=True).start()
 
 def cec_guard(gen):  # after Kodi starts: it must open the CEC adapter within 60 s. If not, SAY SO (journal + web page) and retry Kodi once
@@ -338,34 +331,19 @@ def cec_guard(gen):  # after Kodi starts: it must open the CEC adapter within 60
         if d: CEC.update(state='ok', detail=f'Kodi is connected to {d}'); log('Kodi CEC ok:', d); return
     why = kodi_cec_log() or 'Kodi wrote nothing about CEC (libcec missing, or CEC switched off in Kodi: Settings > System > Input > Peripherals)'
     log('KODI DID NOT CONNECT TO CEC:', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE (/dev/cec* missing)')
-    CEC['tries'] += 1
-    if CEC['tries'] <= 1 and glob.glob('/dev/cec*') and CEC['gen'] == gen:
-        log('restarting Kodi once to retry CEC')
-        with hdmi_lock:
-            cec_free(); cec_wait_ready(); sh(['systemctl', 'restart', 'flipos-kodi'], 60)
-        return cec_guard_start(reset=False)
-    CEC.update(state='failed', detail=why[:200] + ' - run: sudo flipos-cec')
+    CEC.update(state='failed', detail=why[:200] + ' - run: sudo flipos-cec')   # status only: this never restarts or touches Kodi
 
-cec_lock = threading.Lock()
-def kodi_running():  # Kodi (running or starting/stopping) owns the CEC adapter: nothing else may open it meanwhile
+def kodi_running():  # only used for the CEC status pill
     if sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating', 'deactivating'): return True
-    p = sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin']).split()          # Kodi started some other way (your own account)
+    p = sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin']).split()
     return bool(p) and p[0].isdigit()
 
-def cec_free():  # make sure no leftover cec-client still holds the adapter (it would stop Kodi from getting it)
-    sh(['pkill', '-x', 'cec-client'])
+def cec(cmd):
+    d = cec_dev()
+    return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
 
-def cec(*cmds):
-    # ONE cec-client session for all commands (each new session re-registers the Pi on the CEC bus). Never while Kodi runs:
-    # a second CEC client takes the adapter away from Kodi and the TV remote stops working.
-    if kodi_running(): return None
-    with cec_lock:
-        if kodi_running(): return None
-        d = cec_dev()
-        return sh(['cec-client', '-d', '1', '-t', 'p', '-o', 'FlipOS'] + ([d] if d else []), 30, '\n'.join(cmds) + '\nq\n')
-
-def tv_wake():  # desktop only: wake the TV and make the Pi the active source (with Kodi that is Kodi's own job)
-    cec('on 0', 'as')
+def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
+    cec('on 0'); cec('as')
 
 def wake_later(delay):
     global WAKE
@@ -483,7 +461,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
     if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
     log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
-    wake_cancel(); cec_free(); CEC.update(state='idle', detail='', gen=CEC['gen'] + 1)
+    wake_cancel(); CEC.update(state='idle', detail='', gen=CEC['gen'] + 1)
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
@@ -491,7 +469,6 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
     if not want: return True
     if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
-    if want == 'flipos-kodi': cec_free(); cec_wait_ready()                           # Kodi opens CEC once at start: adapter must exist, be free and the TV must have answered
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
         sh(['systemctl', 'start', want], 40)
@@ -501,7 +478,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
             if st == 'active' and hdmi_up(want):
                 log(f'{want} is up after {int(time.time() - t0)} s')
                 if want == 'flipos-kodi': cec_guard_start()
-                if want == 'lightdm': wake_later(2)                                # desktop: wake the TV + select this input. Kodi does this itself over CEC
+                wake_later(2)                                                       # wake the TV and select this input
                 if want == 'lightdm': set_fix_window()
                 return True
             if st in ('failed', 'inactive'): break                                   # it died: no point waiting any longer
@@ -555,10 +532,9 @@ def media(d):
     if a == 'kodi': return hdmi({'mode': 'kodi'})
     if a == 'plex': return sh(['systemctl', 'start', 'plexmediaserver']) or 'Plex server up: port 32400 /web'
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
-    cmd = {'tv_on': ('on 0', 'as'), 'tv_off': ('standby 0',), 'tv_active': ('as',)}.get(a)
+    cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
     if not cmd: return 'bad request'
-    if kodi_running(): return 'Kodi is on HDMI and controls the TV itself over CEC (use the TV remote). To use these buttons switch HDMI to Desktop or Off first.'
-    return cec(*cmd) or 'sent'
+    return cec(cmd) or 'sent'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
 FOX = {'starts': [], 'end': 0.0}
@@ -713,6 +689,7 @@ class H(BaseHTTPRequestHandler):
             if u.path == '/api/fox': return self.js(fox(q))
             if u.path == '/api/activity': return self.js(activity())
             if u.path == '/api/audio': return self.js(audio_info())
+            if u.path == '/api/sdrcheck': return self.js(sdr_check())
             if u.path == '/api/sensor': return self.js(sensor_status())
             if u.path == '/api/frame':
                 try:
@@ -722,6 +699,7 @@ class H(BaseHTTPRequestHandler):
                 self.send_header('X-Logical', r.headers.get('X-Logical', '240x160')); self.send_header('Content-Length', str(len(b)))
                 self.end_headers(); return self.wfile.write(b)
             return self.send_error(404)
+        if self.command == 'HEAD' and u.path.startswith('/sdr/'): self.send_response(200); self.send_header('Content-Type', 'audio/mpeg'); return self.end_headers()
         if u.path == '/favicon.ico': self.send_response(204); self.send_header('Content-Length', '0'); return self.end_headers()
         if u.path == '/healthz': return self.js({'ok': True, 'version': VERSION})
         root = ui_root()                                   # looked up on every request: copying the ui folder in later needs no restart

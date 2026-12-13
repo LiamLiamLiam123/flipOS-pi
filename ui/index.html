@@ -49,7 +49,7 @@ small{max-width:520px;text-align:center;line-height:1.6;color:#6a6a70}
  </div>
 </div>
 <div id="snd">
- <div class="r"><b>Sound</b><label><input type="checkbox" id="web"> in this browser</label><label>vol <input type="range" id="vol" min="0" max="1" step=".05"></label></div>
+ <div class="r"><b>Sound</b><label><input type="checkbox" id="web"> in this browser</label><label>vol <input type="range" id="vol" min="0" max="1" step=".05"></label><button id="btest">Test beep</button><span id="astat"></span></div>
  <div class="r"><b>Pi out</b><select id="aout"></select><button id="atest">Test</button></div>
  <div class="r"><b>SDR</b><input type="number" id="sf" value="98.0" step="0.1" min="0.5" max="1766"> MHz
   <select id="sm"><option value="wbfm">FM broadcast</option><option value="fm">NFM</option><option value="am">AM</option><option value="usb">USB</option><option value="lsb">LSB</option></select>
@@ -95,11 +95,20 @@ const J=(p,b)=>fetch('/api/'+p,{method:b?'POST':'GET',headers:{'X-Token':tok},bo
 const msg=t=>{$('#sndmsg').textContent=t||''};
 const au=new Audio(),SIL='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 let ac=null,webOn=false,vol=.8,playing='',tryAt=0,lastFox=null,hunting=false;
-try{webOn=localStorage.getItem('fsnd')=='1';vol=+(localStorage.getItem('fvol')||.8)}catch(e){}
+webOn=true;try{webOn=localStorage.getItem('fsnd')!='0';vol=+(localStorage.getItem('fvol')||.8)}catch(e){}   // sound in the browser is ON unless you turned it off
 $('#web').checked=webOn;$('#vol').value=vol;au.volume=vol;
 function unlock(){   // browsers only allow sound after a click: do the click-time setup here
  try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();if(ac.resume)ac.resume()}catch(e){}
  try{au.src=SIL;au.play().catch(()=>{})}catch(e){};playing=''}
+const ast=t=>{$('#astat').textContent=t||''};
+document.addEventListener('click',()=>{if(webOn&&!ac)unlock()},{once:true});   // the first click anywhere on the page unlocks browser sound
+$('#btest').onclick=()=>{unlock();if(!ac){ast('this browser has no Web Audio');return}beep(880);setTimeout(()=>beep(1320),180);
+ ast('beeps sent to the browser (audio '+ac.state+', vol '+Math.round(vol*100)+'%). Heard nothing? check this tab is not muted and the device volume');setTimeout(()=>ast(''),6000)};
+async function whyQuiet(){   // the audio element hides HTTP errors: ask the Pi what is going on
+ try{const c=await J('sdrcheck');ast(!c.sdr_on?'SDR is not running'+(c.rtl_log?': '+c.rtl_log:''):!c.ffmpeg?'ffmpeg is not installed on the Pi (sudo apt install ffmpeg)':!c.encoder_running?'SDR runs but the mp3 encoder did not start':c.mp3_bytes<2000?'SDR runs but no audio data comes out of rtl_fm yet':'stream is flowing from the Pi ('+c.mp3_bytes+' bytes) - the browser is not playing it: check tab mute / volume')}catch(e){ast('cannot reach the Pi: '+e)}}
+au.addEventListener('playing',()=>ast('SDR playing in this browser'));
+au.addEventListener('error',()=>{ast('browser audio error '+(au.error?au.error.code:'?'));whyQuiet()});
+au.addEventListener('stalled',()=>setTimeout(()=>{if(playing&&au.readyState<3)whyQuiet()},4000));
 $('#web').onchange=e=>{webOn=e.target.checked;try{localStorage.setItem('fsnd',webOn?'1':'0')}catch(x){}
  if(webOn)unlock();else{au.pause();au.removeAttribute('src');au.load();playing=''}};
 $('#vol').oninput=e=>{vol=+e.target.value;au.volume=vol;try{localStorage.setItem('fvol',vol)}catch(x){}};
