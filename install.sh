@@ -13,7 +13,7 @@ apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl
 
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
-for p in lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
+for p in v4l-utils lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
   if apt-cache policy "$p" 2>/dev/null | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
 for p in $OPT; do apt-get install -y "$p" || echo "WARNING: $p failed to install"; done
@@ -35,9 +35,12 @@ if [ "${PLEX:-1}" = 1 ]; then
 fi
 
 id flip &>/dev/null || useradd -m -G video,render,input,audio,plugdev flip
+usermod -aG video,render,input,audio,plugdev flip 2>/dev/null || true   # also for an account that already existed: Kodi runs as 'flip' and needs /dev/cec* (group video)
 [ -n "${IMAGE_BUILD:-}" ] && echo 'flip:flipos' | chpasswd
 install -d /opt/flipos /etc/flipos
+rm -rf /opt/flipos/ui                                                     # no stale/half-copied web page folder (a missing ui/index.html = "404 Not Found" on :8080)
 cp -r "$SRC/flipd.py" "$SRC/flipdisplay.py" "$SRC/ui" /opt/flipos/
+[ -f /opt/flipos/ui/index.html ] || { echo "ERROR: ui/index.html was not copied - run install.sh from the full FlipOS folder (it must contain the ui/ folder)"; exit 1; }
 install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
 install -m 755 "$SRC/flipos-lcdshow-cleanup.sh" /usr/local/bin/flipos-lcdshow-cleanup
 install -m 755 "$SRC/flipos-diag.sh" /usr/local/bin/flipos-diag
@@ -130,6 +133,11 @@ chmod +x /usr/local/bin/flipos-kodi-stop
 # undo that (the setting stays until reboot) and remove its leftovers.
 rm -f /usr/local/bin/flipos-cec-perm /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode
 for d in /dev/cec[0-9]*; do [ -e "$d" ] && { chgrp video "$d"; chmod 660 "$d"; }; done
+# make that permanent (Kodi runs as 'flip', group video): applies at every boot and whenever the adapter appears
+echo 'SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"' > /etc/udev/rules.d/99-flipos-cec.rules
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=cec --action=change 2>/dev/null || true
+grep -qE '^\s*hdmi_ignore_cec' "${CT:-/boot/firmware/config.txt}" 2>/dev/null && echo "WARNING: config.txt has hdmi_ignore_cec*, which turns HDMI-CEC off - remove that line for the TV remote to work in Kodi"
 
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
 [Unit]
@@ -180,3 +188,4 @@ systemctl enable flipos-console flipos-daemon flipos-display
 
 echo; echo "FlipOS installed. Edit /etc/flipos/display.json to match your screen/buttons, then: sudo reboot"
 echo "Web UI (optional, from another device): http://flipos.local:8080/?token=$(cat /etc/flipos/token)"
+sleep 2; curl -s -o /dev/null -w "Web UI self-test: HTTP %{http_code} (want 200)\n" http://127.0.0.1:8080/ 2>/dev/null || echo "Web UI self-test: daemon not answering yet - check: sudo journalctl -u flipos-daemon -n 30"

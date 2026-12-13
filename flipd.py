@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-12b'
+VERSION = '2026-12-13a'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-UI = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ui')
+HERE = os.path.dirname(os.path.abspath(__file__))
+UI_DIRS = [os.path.join(HERE, 'ui'), '/opt/flipos/ui', os.path.join(os.getcwd(), 'ui')]
+def ui_root():   # first folder that really has index.html (survives a half-copied install or a different working folder)
+    for d in UI_DIRS:
+        if os.path.isfile(os.path.join(d, 'index.html')): return os.path.realpath(d)
+    return None
+UI = ui_root() or os.path.join(HERE, 'ui')
+MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json',
+        '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8'}
+NO_UI = ('<!doctype html><meta charset=utf-8><title>FlipOS</title><body style="font:14px monospace;background:#0c0c0e;color:#ccc;padding:24px">'
+         '<h2 style="color:#ff8200">FlipOS daemon is running, but its web page files are missing</h2>'
+         '<p>Looked for <code>index.html</code> in: %s</p><p>Fix: re-run <code>sudo ./install.sh</code> from the FlipOS folder, or '
+         '<code>sudo cp -r ui /opt/flipos/</code> then <code>sudo systemctl restart flipos-daemon</code>.</p>'
+         '<p>The API still works: <a style="color:#ff8200" href="/api/status%s">/api/status</a></p>')
 PORT = int(os.environ.get('FLIPOS_PORT', 8080))
 TOKEN = open('/etc/flipos/token').read().strip() if os.path.exists('/etc/flipos/token') else None
 ARG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$')   # hosts / CIDRs / ifaces only
@@ -143,12 +156,38 @@ def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
 WAKE = None
 def log(*a): print('hdmi:', *a, flush=True)   # shows in: journalctl -u flipos-daemon
 
-def cec(cmd):
-    d = cec_dev()
-    return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+def cec_wait_ready(timeout=12):  # wait (max ~12 s) until the CEC adapter node exists and the TV has told its physical address
+    for _ in range(timeout * 2):
+        d = cec_dev()
+        if d:
+            o = sh(['cec-ctl', '-d', d, '--skip-info'], 5) if shutil.which('cec-ctl') else ''
+            if not o or 'not installed' in o: time.sleep(2); return True              # no cec-ctl: a short pause is all we can do
+            m = re.search(r'Physical Address\s*:\s*(\S+)', o)
+            if m and m[1] != 'f.f.f.f': return True
+        time.sleep(.5)
+    log('CEC adapter not ready after', timeout, 's (no TV answer on the CEC pin?) - starting Kodi anyway')
+    return False
 
-def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
-    cec('on 0'); cec('as')
+cec_lock = threading.Lock()
+def kodi_running():  # Kodi (running or starting/stopping) owns the CEC adapter: nothing else may open it meanwhile
+    if sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating', 'deactivating'): return True
+    p = sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin']).split()          # Kodi started some other way (your own account)
+    return bool(p) and p[0].isdigit()
+
+def cec_free():  # make sure no leftover cec-client still holds the adapter (it would stop Kodi from getting it)
+    sh(['pkill', '-x', 'cec-client'])
+
+def cec(*cmds):
+    # ONE cec-client session for all commands (each new session re-registers the Pi on the CEC bus). Never while Kodi runs:
+    # a second CEC client takes the adapter away from Kodi and the TV remote stops working.
+    if kodi_running(): return None
+    with cec_lock:
+        if kodi_running(): return None
+        d = cec_dev()
+        return sh(['cec-client', '-d', '1', '-t', 'p', '-o', 'FlipOS'] + ([d] if d else []), 30, '\n'.join(cmds) + '\nq\n')
+
+def tv_wake():  # desktop only: wake the TV and make the Pi the active source (with Kodi that is Kodi's own job)
+    cec('on 0', 'as')
 
 def wake_later(delay):
     global WAKE
@@ -266,7 +305,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
     if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
     log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
-    wake_cancel()
+    wake_cancel(); cec_free()
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
@@ -274,6 +313,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
     if not want: return True
     if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
+    if want == 'flipos-kodi': cec_free(); cec_wait_ready()                           # Kodi opens CEC once at start: adapter must exist, be free and the TV must have answered
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
         sh(['systemctl', 'start', want], 40)
@@ -282,7 +322,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
             time.sleep(.5); st = act(want)
             if st == 'active' and hdmi_up(want):
                 log(f'{want} is up after {int(time.time() - t0)} s')
-                wake_later(2)                                                       # wake the TV and select this input
+                if want == 'lightdm': wake_later(2)                                # desktop: wake the TV + select this input. Kodi does this itself over CEC
                 if want == 'lightdm': set_fix_window()
                 return True
             if st in ('failed', 'inactive'): break                                   # it died: no point waiting any longer
@@ -351,9 +391,10 @@ def media(d):
     if a == 'kodi': return hdmi({'mode': 'kodi'})
     if a == 'plex': return sh(['systemctl', 'start', 'plexmediaserver']) or 'Plex server up: port 32400 /web'
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
-    cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
+    cmd = {'tv_on': ('on 0', 'as'), 'tv_off': ('standby 0',), 'tv_active': ('as',)}.get(a)
     if not cmd: return 'bad request'
-    return cec(cmd) or 'sent'
+    if kodi_running(): return 'Kodi is on HDMI and controls the TV itself over CEC (use the TV remote). To use these buttons switch HDMI to Desktop or Off first.'
+    return cec(*cmd) or 'sent'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
 FOX = {'starts': [], 'end': 0.0}
@@ -483,10 +524,25 @@ class H(BaseHTTPRequestHandler):
                 self.send_header('X-Logical', r.headers.get('X-Logical', '240x160')); self.send_header('Content-Length', str(len(b)))
                 self.end_headers(); return self.wfile.write(b)
             return self.send_error(404)
-        p = os.path.normpath(os.path.join(UI, u.path.lstrip('/') or 'index.html'))
-        if not p.startswith(UI) or not os.path.isfile(p): return self.send_error(404)
-        b = open(p, 'rb').read(); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
-        self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+        if u.path == '/favicon.ico': self.send_response(204); self.send_header('Content-Length', '0'); return self.end_headers()
+        if u.path == '/healthz': return self.js({'ok': True, 'version': VERSION})
+        root = ui_root()                                   # looked up on every request: copying the ui folder in later needs no restart
+        if not root:
+            b = (NO_UI % (', '.join(UI_DIRS), ('?token=' + (q.get('token') or [''])[0]) if q.get('token') else '')).encode()
+            print('web: no index.html in', UI_DIRS, flush=True)
+            self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(b))); self.end_headers(); return self.wfile.write(b)
+        rel = u.path.lstrip('/')
+        if rel in ('', 'index', 'index.htm'): rel = 'index.html'                      # "/" and "/index" both open the page
+        p = os.path.realpath(os.path.join(root, rel))
+        if os.path.isdir(p): p = os.path.join(p, 'index.html')
+        if not (p == root or p.startswith(root + os.sep)) or not os.path.isfile(p):
+            print('web: 404 for', u.path, '(page folder:', root + ')', flush=True)   # shows in: journalctl -u flipos-daemon
+            return self.send_error(404, 'FlipOS page file not found: ' + u.path)
+        b = open(p, 'rb').read(); self.send_response(200); self.send_header('Content-Type', MIME.get(os.path.splitext(p)[1].lower(), 'application/octet-stream'))
+        self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(b))); self.end_headers()
+        if self.command != 'HEAD': self.wfile.write(b)
+    do_HEAD = do_GET
     def do_POST(self):
         u = urlparse(self.path); q = parse_qs(u.query)
         if not self.authed(q) or not u.path.startswith('/api/') or u.path[5:] not in POST: return self.send_error(403)
@@ -505,4 +561,9 @@ if __name__ == '__main__':
             try: open('/run/flipos-booted', 'w').close()
             except OSError: pass
         threading.Thread(target=hdmi_watch, daemon=True).start()
-    print(f'flipd {VERSION} on :{PORT}', flush=True); ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
+    print(f'flipd {VERSION} on :{PORT}  page folder: {ui_root() or "MISSING"}', flush=True)
+    try: srv = ThreadingHTTPServer(('0.0.0.0', PORT), H)
+    except OSError as e:
+        # most common cause: Kodi's own web server (Settings > Services > Control) or another program already uses port 8080
+        print(f'flipd: cannot listen on :{PORT} ({e}). Who has it: sudo ss -ltnp | grep :{PORT}', flush=True); raise SystemExit(1)
+    srv.serve_forever()
