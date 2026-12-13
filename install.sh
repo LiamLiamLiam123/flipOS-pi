@@ -142,24 +142,35 @@ chmod +x /usr/local/bin/flipos-kodi-stop
 rm -f /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode /etc/udev/rules.d/99-flipos-cec.rules
 cat > /usr/local/bin/flipos-cec-perm <<'U'
 #!/bin/sh
-# Kodi uses the first CEC adapter it can open. On the Pi 5 there is one adapter per HDMI port, and the first (/dev/cec0) may belong to the port
-# WITHOUT the TV - Kodi then cannot open it ("failed to initialise"). Only the adapter of a connected HDMI port stays available to Kodi.
-# Which adapter belongs to which port is read from sysfs (not guessed from the number). If no port reports "connected", nothing is hidden.
-SYS=${FLIPOS_SYS:-/sys}; DEVS=${FLIPOS_DEV:-/dev}
+# Pi 5: one CEC adapter per HDMI port. Kodi starts a CEC connection for EVERY adapter it sees; the one on the port without a TV can never
+# connect and shows "failed to initialise" every time. So before Kodi starts, the adapter of a port with no screen is hidden from Kodi
+# (/dev/null mounted over it, or root-only as a fallback); "flipos-cec-perm release" (after Kodi stops) puts everything back.
+# Which adapter belongs to which port is read from sysfs. If no port reports "connected", nothing is hidden.
+SYS=${FLIPOS_SYS:-/sys}; DEVS=${FLIPOS_DEV:-/dev}; HID=${FLIPOS_HIDDEN:-/run/flipos-cec-hidden}
 port_of() {
   p=$(readlink -f "$SYS/class/cec/$1/device" 2>/dev/null)
   case "$p" in *701400*|*hdmi0*|*hdmi@0*) echo HDMI-A-1;; *706400*|*hdmi1*) echo HDMI-A-2;; *) case "$1" in cec0) echo HDMI-A-1;; *) echo HDMI-A-2;; esac;; esac
 }
+mounted() { awk -v p="$1" '$5==p{f=1} END{exit !f}' /proc/self/mountinfo 2>/dev/null; }
+unhide() { n=0; while mounted "$1" && [ $n -lt 5 ]; do umount "$1" 2>/dev/null || break; n=$((n+1)); done; chgrp video "$1"; chmod 660 "$1"; }
+if [ "$1" = release ]; then for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] && unhide "$d"; done; echo 0 > "$HID"; exit 0; fi
 conn=0
 for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
+  unhide "$d"
   grep -qx connected "$SYS"/class/drm/card*-"$(port_of "${d##*/}")"/status 2>/dev/null && conn=1
 done
+hidden=0
 for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
   n=${d##*/}; c=$(port_of "$n")
-  if [ "$conn" = 0 ] || grep -qx connected "$SYS"/class/drm/card*-"$c"/status 2>/dev/null; then chgrp video "$d"; chmod 660 "$d"; st="available to Kodi"
-  else chmod 600 "$d"; st="hidden (no screen on that port)"; fi
+  if [ "$conn" = 0 ] || grep -qx connected "$SYS"/class/drm/card*-"$c"/status 2>/dev/null; then st="available to Kodi"
+  else
+    chmod 600 "$d"; st="hidden: root-only"
+    [ -z "$FLIPOS_NOMOUNT" ] && mount --bind /dev/null "$d" 2>/dev/null && st="hidden: /dev/null over it"
+    hidden=$((hidden+1))
+  fi
   logger -t flipos-cec-perm "$n = $c: $st" 2>/dev/null
 done
+echo $hidden > "$HID"
 exit 0
 U
 chmod +x /usr/local/bin/flipos-cec-perm
@@ -178,6 +189,7 @@ StandardInput=tty
 ExecStartPre=+/usr/local/bin/flipos-cec-perm
 ExecStart=/usr/bin/cage -s -- /usr/bin/kodi-standalone
 ExecStop=/usr/local/bin/flipos-kodi-stop
+ExecStopPost=+/usr/local/bin/flipos-cec-perm release
 KillMode=mixed
 TimeoutStopSec=25
 SuccessExitStatus=143 SIGTERM

@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # FlipOS CEC check: does the Pi see the TV, and did Kodi really connect?   Run:  sudo flipos-cec      (paste the output into the chat)
 [ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
+if [ "$1" = test ]; then   # sudo flipos-cec test : stops Kodi/desktop (HDMI mode off), asks the TV over CEC, then puts everything back
+  M=/etc/flipos/hdmi.mode; OLD=$(cat $M 2>/dev/null || echo desktop); echo "HDMI mode was: $OLD -> switching to off for the test (a few seconds)..."
+  echo off > $M; for i in $(seq 1 40); do systemctl is-active --quiet flipos-kodi || systemctl is-active --quiet lightdm || break; sleep 1.5; done
+  /usr/local/bin/flipos-cec-perm release; sleep 1
+  for c in /dev/cec[0-9]*; do echo "=== $c ($(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##'))"; cec-ctl -d "$c" 2>&1 | grep -iE "physical|logical addr|vendor|state" | head -5; done
+  for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; for e in $d/edid; do [ -s "$e" ] && { echo "  EDID size $(wc -c < $e) bytes"; command -v edid-decode >/dev/null && edid-decode "$e" 2>/dev/null | grep -iE "manufacturer|model|CEC|physical|source physical" | head -6; }; done; done
+  D=$(for c in /dev/cec[0-9]*; do p=$(readlink -f /sys/class/cec/$(basename $c)/device); n=$(basename $c); case "$p" in *706400*) q=HDMI-A-2;; *701400*) q=HDMI-A-1;; *) [ $n = cec0 ] && q=HDMI-A-1 || q=HDMI-A-2;; esac; grep -qx connected /sys/class/drm/card*-$q/status 2>/dev/null && echo $c; done | head -1)
+  if [ -n "$D" ]; then echo "=== asking the TV over $D (this is what Kodi needs; takes ~15 s)"; printf 'scan\nq\n' | timeout 40 cec-client -d 1 -t p -o FlipOS "$D" 2>&1 | grep -vE "^$|waiting for input" | head -40
+  else echo "no HDMI port reports 'connected'"; fi
+  echo "(a TV that answers shows 'device #0: TV' with its vendor + 'power status'. Physical Address f.f.f.f above = the Pi could not read a CEC address from that screen's EDID = CEC cannot work on that port/screen)"
+  echo "$OLD" > $M; echo "HDMI mode restored to: $OLD"; exit 0
+fi
 echo "## adapters (Pi 5: /dev/cec0 = HDMI0 / HDMI-A-1, /dev/cec1 = HDMI1 / HDMI-A-2)"; ls -l /dev/cec* 2>&1
 for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; done
 for c in /sys/class/cec/cec*; do [ -e "$c" ] && echo "$(basename $c) belongs to: $(readlink -f $c/device | sed 's#.*/##')   (107c701400 = HDMI-A-1, 107c706400 = HDMI-A-2)"; done

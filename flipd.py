@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-13d'
+VERSION = '2026-12-13e'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -320,9 +320,15 @@ def kodi_cec_dev():  # the /dev/cecN that Kodi really has open right now (None =
 
 KODI_LOG_GLOB = '/home/*/.kodi/temp/kodi.log'
 CEC_ERR = re.compile(r'could not opening a connection to the CEC adapter|libCEC couldn.t|could not initialise libCEC', re.I)
-def kodi_cec_errors():  # how many times Kodi has logged "could not open a connection to the CEC adapter" since it started (it retries every ~20 s)
-    n = 0
-    for k in glob.glob(KODI_LOG_GLOB): n += sum(1 for l in rd(k).splitlines() if CEC_ERR.search(l))
+def kodi_cec_errors(window=45):  # how many "could not open a connection to the CEC adapter" Kodi logged in the last <window> s (each Kodi CEC connection retries every ~20 s)
+    import datetime
+    n, now = 0, datetime.datetime.now()
+    for k in glob.glob(KODI_LOG_GLOB):
+        for l in rd(k).splitlines():
+            if CEC_ERR.search(l):
+                try: t = datetime.datetime.strptime(l[:19], '%Y-%m-%d %H:%M:%S')
+                except ValueError: continue
+                if 0 <= (now - t).total_seconds() < window: n += 1
     return n
 
 def kodi_cec_log():  # what Kodi itself wrote about CEC
@@ -334,22 +340,23 @@ def kodi_cec_log():  # what Kodi itself wrote about CEC
 def cec_guard_start():
     CEC['gen'] += 1; threading.Thread(target=cec_guard, args=(CEC['gen'],), daemon=True).start()
 
-def cec_guard(gen):  # watches Kodi's log: failed = Kodi keeps logging that it cannot open the adapter; ok = it opened it and stopped complaining
+def cec_guard(gen):  # failed = Kodi keeps failing to open the adapter of the port that HAS the screen; the hidden/unused adapter is expected to log 1 error per ~20 s
     CEC.update(state='waiting', detail='waiting for Kodi to open the CEC adapter')
-    seen, last_err, t0, started = kodi_cec_errors(), 0.0, time.time(), False
+    t0 = time.time()
     while True:
         time.sleep(4)
         if CEC['gen'] != gen: return
         if not kodi_running(): CEC.update(state='idle', detail=''); return
-        n = kodi_cec_errors()
-        if n > seen:
-            seen = n; last_err = time.time()
+        try: hid = int(rd('/run/flipos-cec-hidden', '0') or 0)
+        except ValueError: hid = 0
+        n, dev = kodi_cec_errors(), kodi_cec_dev()
+        if n > 3 * hid:      # more errors than the hidden adapter(s) alone can explain (1 per ~20 s each = at most 3 per 45 s)
             why = kodi_cec_log() or 'Kodi cannot open the CEC adapter'
-            CEC.update(state='failed', detail='Kodi: could not open a connection to the CEC adapter ' + str(n) + 'x (' + why[:140] + ') - run: sudo flipos-cec')
-            log('KODI CANNOT OPEN THE CEC ADAPTER (' + str(n) + 'x):', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE')
-        elif CEC['state'] != 'failed' and kodi_cec_dev() and time.time() - t0 > 25: CEC.update(state='ok', detail='Kodi has ' + kodi_cec_dev() + ' open and logs no CEC errors'); started = True
-        elif CEC['state'] == 'failed' and time.time() - last_err > 45: CEC.update(state='ok', detail='Kodi connected (no CEC errors for 45 s)')
-        elif CEC['state'] == 'waiting' and time.time() - t0 > 90 and not kodi_cec_dev(): CEC.update(state='failed', detail='Kodi never opened a CEC adapter - run: sudo flipos-cec')
+            if CEC['state'] != 'failed': log('KODI CANNOT OPEN THE CEC ADAPTER:', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE')
+            CEC.update(state='failed', detail=f'Kodi cannot open the CEC adapter of the port with the screen ({n} errors in 45 s): ' + why[:120] + ' - run: sudo flipos-cec test')
+        elif dev and time.time() - t0 > 25:
+            CEC.update(state='ok', detail=f'Kodi has {dev} open' + (' (the unused port\'s adapter is hidden; Kodi may still show a harmless "failed to initialise" for it)' if hid else ''))
+        elif time.time() - t0 > 90 and not dev: CEC.update(state='failed', detail='Kodi never opened a CEC adapter - run: sudo flipos-cec test')
 
 def kodi_running():  # only used for the CEC status pill
     if sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating', 'deactivating'): return True
