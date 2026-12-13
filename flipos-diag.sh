@@ -4,7 +4,7 @@
 OUT="${SUDO_USER:+/home/$SUDO_USER}"; OUT="${OUT:-$HOME}/flipos-diag.txt"
 BOOT=/boot/firmware; [ -d "$BOOT" ] || BOOT=/boot
 {
-echo "## versions (want 2026-12-13a twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
+echo "## versions (want 2026-12-13b twice)"; grep -h "^VERSION" /opt/flipos/flipd.py /opt/flipos/flipdisplay.py 2>/dev/null; echo "new screen UI installed: $(grep -c EvKeys /opt/flipos/flipdisplay.py 2>/dev/null)   python3-evdev installed: $(dpkg -s python3-evdev 2>/dev/null | grep -c 'Status: install ok')"; ls /usr/local/bin/flipos-* 2>/dev/null
 echo "## os / kernel"; . /etc/os-release; echo "$PRETTY_NAME  $(uname -r)"; tr -d '\0' </proc/device-tree/model 2>/dev/null; echo
 echo "## framebuffers"; for f in /sys/class/graphics/fb[0-9]*; do [ -e "$f/name" ] && echo "$(basename $f) $(cat $f/name) $(cat $f/virtual_size)"; done
 echo "## HDMI modes / EDID (first mode = the monitor's preferred one)"; for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo "$d: edid bytes=$(wc -c < $d/edid)"; head -4 $d/modes; }; done; DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 xrandr 2>&1 | head -12
@@ -13,6 +13,8 @@ echo "## CEC adapters (Kodi must be the only program using them)"; echo "flip us
 for c in /dev/cec[0-9]*; do [ -e "$c" ] && { echo "--- $c"; cec-ctl -d "$c" --skip-info 2>&1 | grep -iE "physical|logical|state|vendor|error|busy|not" | head -6; }; done
 echo "cec-client running now (should be none while Kodi is up): $(pgrep -a cec-client | head -2)"; echo "CEC lines in config.txt: $(grep -iE 'cec' "$BOOT/config.txt" 2>/dev/null | tr '\n' ' ')"
 echo "kodi.log CEC (last 20):"; for k in /home/*/.kodi/temp/kodi.log; do [ -f "$k" ] && grep -iE "cec|libcec" "$k" | tail -20; done
+echo "## audio (Pi speakers)"; echo "output setting: $(cat /etc/flipos/audio.device 2>&1)"; aplay -l 2>&1 | grep -E "^card|no soundcards"; echo "pipewire/pulse of flip: $(ls /run/user/$(id -u flip 2>/dev/null)/pulse/native /run/user/$(id -u flip 2>/dev/null)/pipewire-0 2>&1 | tr '\n' ' ')"; echo "last sound-output error: $(tail -n 3 /run/flipos-audio.log 2>&1)"
+echo "## SDR dongle"; lsusb 2>&1 | grep -i -E "rtl|realtek|0bda" ; echo "last rtl_fm output: $(tail -n 4 /run/flipos-sdr.log 2>&1)"; lsmod | grep -E "dvb_usb_rtl|rtl28|r820t" 
 echo "## web page (want index.html present + HTTP 200)"; ls -l /opt/flipos/ui 2>&1 | head -4; curl -s -o /dev/null -w "GET / -> HTTP %{http_code}\n" http://127.0.0.1:8080/ 2>&1; ss -ltnp 2>/dev/null | grep -E ":8080 " | head -3
 
 echo "## HDMI default at boot: $(cat /etc/flipos/hdmi.boot 2>&1)   current: $(cat /etc/flipos/hdmi.mode 2>&1)"

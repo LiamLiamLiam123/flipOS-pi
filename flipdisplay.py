@@ -2,7 +2,7 @@
 """flipdisplay - FlipOS main UI on an SPI LCD (ILI9486 / ST7789 / ILI9341) with XPT2046 touch and/or GPIO buttons. Thin client of flipd.
 FLIPDISPLAY_SIM=1 runs without hardware (writes /tmp/flipdisplay.png; stdin: w a s d r e v q = keys, 't X Y' = tap)."""
 import glob, io, json, os, queue, re, sys, threading, time, urllib.request
-VERSION = '2026-12-13a'
+VERSION = '2026-12-13b'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
@@ -453,7 +453,7 @@ class UI:
         S = dict(r=a['rssi'], h=[], on=True)
         def loop():
             while S['on']:
-                m = next((p for p in api('fox').get('aps', []) if p['bssid'] == a['bssid']), None)
+                m = next((p for p in api('fox?bssid=' + a['bssid']).get('aps', []) if p['bssid'] == a['bssid']), None)
                 if m: S['r'] = m['rssi']; S['h'] = (S['h'] + [m['rssi']])[-40:]
                 time.sleep(.5)
         threading.Thread(target=loop, daemon=True).start()

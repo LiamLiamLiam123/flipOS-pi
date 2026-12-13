@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
-import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-13a'
+import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
+VERSION = '2026-12-13b'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -89,40 +89,178 @@ def router(d):
     on = bool({'flipos-lan', 'flipos-ap'} & set(nm_names('--active')))
     return '\n'.join(o for o in out if o) + f'\nRESULT: {"ON" if on else "OFF"}'
 
-# ---- 2. SDR: rtl_fm -> ffmpeg -> mp3 stream to the browser
+# ---- 2. SDR: rtl_fm -> (Pi speakers) + (mp3 stream to any number of browsers)
 sdr_info = {}   # what the SDR is tuned to while it plays (shown on the web page)
+SESS = {'subs': set(), 'pi': False}   # web listeners of the current SDR session (queues of mp3 chunks)
+RATE = 48000
+AUDIO_CFG = '/etc/flipos/audio.device'   # auto | off | pulse | an ALSA device such as plughw:CARD=Device,DEV=0
+AUDIO_LOG, SDR_LOG = '/run/flipos-audio.log', '/run/flipos-sdr.log'
+
+def audio_cards():  # sound cards the Pi can play on (HDMI audio of each port, USB speakers/DACs, ...)
+    return [dict(value=f'plughw:CARD={m[2]},DEV={m[4]}', label=f'{m[3].strip()} - {m[5].strip()}', hdmi='hdmi' in m[2].lower())
+            for m in re.finditer(r'^card (\d+): (\S+) \[([^\]]*)\], device (\d+): (.*?) \[', sh(['aplay', '-l']), re.M)]
+
+def pulse_cmd(extra=()):  # PipeWire/PulseAudio of the desktop user (Bluetooth speakers, whatever sink the user picked)
+    try:
+        import pwd; u = pwd.getpwnam('flip')
+    except (ImportError, KeyError): return None
+    d = f'/run/user/{u.pw_uid}'
+    if not (os.path.exists(d + '/pulse/native') or os.path.exists(d + '/pipewire-0')): return None
+    pre = ['runuser', '-u', u.pw_name, '--', 'env', f'XDG_RUNTIME_DIR={d}']
+    if shutil.which('paplay'): return pre + ['paplay', '--raw', f'--rate={RATE}', '--format=s16le', '--channels=1', '--latency-msec=120']
+    if shutil.which('pw-cat'): return pre + ['pw-cat', '-p', '--rate', str(RATE), '--format', 's16', '--channels', '1', '-']
+    return None
+
+def alsa_cmd(dev, buf=200000): return ['aplay', '-q', '-D', dev, '-t', 'raw', '-r', str(RATE), '-f', 'S16_LE', '-c', '1', '-B', str(buf), '-']
+
+def audio_sink():  # command that plays raw 48 kHz mono s16 from stdin on the Pi's speakers, or None (= off / nothing found)
+    w = rd(AUDIO_CFG, 'auto') or 'auto'
+    if w == 'off': return None
+    if w in ('pulse', 'pipewire'): return pulse_cmd()
+    if w != 'auto': return alsa_cmd(w)
+    c = pulse_cmd()
+    if c: return c
+    cards = audio_cards()
+    if not cards: return alsa_cmd('default')
+    usb = [x for x in cards if 'usb' in (x['label'] + x['value']).lower()]
+    oth = [x for x in cards if not x['hdmi']]
+    if usb or oth: return alsa_cmd((usb or oth)[0]['value'])
+    for x in cards:                                   # only HDMI audio: take the port that has a screen/TV plugged in
+        n = re.search(r'hdmi-?(\d)', x['value'].lower())
+        if n and any(rd(q) == 'connected' for q in glob.glob(f'/sys/class/drm/card*-HDMI-A-{int(n[1]) + 1}/status')): return alsa_cmd(x['value'])
+    return alsa_cmd(cards[0]['value'])
+
+def sink_name(c):
+    if not c: return 'off'
+    return 'PipeWire/PulseAudio (Bluetooth or the desktop sink)' if c[0] == 'runuser' else ('ALSA ' + c[c.index('-D') + 1] if '-D' in c else c[0])
+
+def tail(p, n=3): return ' | '.join(rd(p).splitlines()[-n:])[:300]
+
 def kill_sdr():
-    for p in sdr_procs: p.kill()
+    for p in sdr_procs:
+        try: p.kill()
+        except OSError: pass
     sdr_procs.clear(); sdr_info.clear()
+    for q in list(SESS['subs']): q.put(None)      # ends the browsers' streams
 
 def sdr_state():
-    if any(p.poll() is None for p in sdr_procs) and sdr_info: return dict(on=True, **sdr_info)   # a dead rtl_fm (no dongle) is not "in use"
+    if sdr_procs and sdr_procs[0].poll() is None and sdr_info: return dict(on=True, **sdr_info)   # a dead rtl_fm (no dongle) is not "in use"
     return {'on': False}
 
-def stream_sdr(h, q):
-    try: f = float(q['f'][0]); m = q.get('m', ['wbfm'])[0]
-    except (KeyError, ValueError): return h.send_error(400)
-    if not 0.5 <= f <= 1766 or m not in ('wbfm', 'fm', 'am', 'usb', 'lsb'): return h.send_error(400)
-    with sdr_lock:
-        kill_sdr()
-        try:
-            rf = subprocess.Popen(['rtl_fm', '-f', f'{f}M', '-M', m, '-s', '170k' if m == 'wbfm' else '24k', '-r', '48k']
-                                  + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            ff = subprocess.Popen(['ffmpeg', '-loglevel', 'quiet', '-f', 's16le', '-ar', '48000', '-ac', '1', '-i', '-',
-                                   '-f', 'mp3', '-b:a', '96k', '-'], stdin=rf.stdout, stdout=subprocess.PIPE)
-        except FileNotFoundError: return h.send_error(503, 'rtl-sdr/ffmpeg not installed')
-        rf.stdout.close(); mine = [rf, ff]; sdr_procs[:] = mine; sdr_info.update(freq=f, mode=m, via='browser')
-    h.send_response(200); h.send_header('Content-Type', 'audio/mpeg'); h.send_header('Cache-Control', 'no-store'); h.end_headers()
+def sdr_pump(rf, sinks):   # one rtl_fm -> every output (Pi speakers and the mp3 encoder for the browsers)
+    try:
+        while True:
+            c = os.read(rf.stdout.fileno(), 4096)
+            if not c: break
+            for x in sinks[:]:
+                try: x.stdin.write(c); x.stdin.flush()
+                except (OSError, ValueError): sinks.remove(x)
+    except OSError: pass
+    for x in sinks:
+        try: x.stdin.close()
+        except (OSError, ValueError): pass
+
+def sdr_mp3(ff, subs):
     try:
         while True:
             c = os.read(ff.stdout.fileno(), 4096)
             if not c: break
+            for q in list(subs):
+                if q.qsize() > 300:               # slow browser: drop old audio instead of growing
+                    try: q.get_nowait()
+                    except queue.Empty: pass
+                q.put(c)
+    except OSError: pass
+    for q in list(subs): q.put(None)
+
+def sdr_start(f, m, pi):   # caller holds sdr_lock. Returns None, or a problem text when it did not start
+    kill_sdr()
+    try:
+        rf = subprocess.Popen(['rtl_fm', '-f', f'{f}M', '-M', m, '-s', '170k' if m == 'wbfm' else '24k', '-r', '48k']
+                              + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'], stdout=subprocess.PIPE, stderr=open(SDR_LOG, 'w'))
+    except FileNotFoundError: return 'rtl_fm not installed (sudo apt install rtl-sdr)'
+    try: ff = subprocess.Popen(['ffmpeg', '-loglevel', 'quiet', '-f', 's16le', '-ar', str(RATE), '-ac', '1', '-i', '-', '-flush_packets', '1',
+                                '-f', 'mp3', '-b:a', '64k', '-'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError: ff = None            # no ffmpeg: Pi speakers still work, the browser cannot listen
+    ap, note, cmd = None, '', (audio_sink() if pi else None)
+    if cmd:
+        try: ap = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=open(AUDIO_LOG, 'w'))
+        except (FileNotFoundError, OSError) as e: note = f'Pi speaker output failed to start: {e}'
+    elif pi: note = 'no sound output found on the Pi (see Pi speakers in the web page, or: aplay -l)'
+    time.sleep(.7)
+    if rf.poll() is not None:                      # the dongle did not start: say why (this used to fail silently = "no sound")
+        why = tail(SDR_LOG) or 'rtl_fm stopped'
+        for x in (ff, ap):
+            if x: x.kill()
+        return 'RTL-SDR did not start: ' + why + (' - is the dongle plugged in? (lsusb | grep -i rtl)' if 'usb' in why.lower() or 'device' in why.lower() or 'found' in why.lower() else '')
+    if ap and ap.poll() is not None: note = 'Pi speaker output failed: ' + (tail(AUDIO_LOG) or 'sound device busy or missing'); ap = None
+    subs = SESS['subs'] = set(); SESS['pi'] = bool(ap)
+    sinks = [x for x in (ff, ap) if x]
+    threading.Thread(target=sdr_pump, args=(rf, sinks), daemon=True).start()
+    if ff: threading.Thread(target=sdr_mp3, args=(ff, subs), daemon=True).start()
+    sdr_procs[:] = [rf] + [x for x in (ff, ap) if x]
+    sdr_info.update(freq=f, mode=m, via='Pi speakers' if ap else 'browser')
+    return note or None
+
+def stream_sdr(h, q):   # /sdr/stream.mp3 joins the running SDR session (or, with f= and m=, starts one for the browser only)
+    with sdr_lock:
+        if q.get('f'):
+            try: f = float(q['f'][0]); m = q.get('m', ['wbfm'])[0]
+            except ValueError: return h.send_error(400)
+            if not 0.5 <= f <= 1766 or m not in ('wbfm', 'fm', 'am', 'usb', 'lsb'): return h.send_error(400)
+            if not (sdr_state().get('on') and sdr_info.get('freq') == f and sdr_info.get('mode') == m):
+                e = sdr_start(f, m, False)
+                if e and not sdr_state().get('on'): return h.send_error(503, e.replace('\n', ' ')[:150])
+        if not sdr_state().get('on'): return h.send_error(409, 'SDR is not playing')
+        subs, qq = SESS['subs'], queue.Queue(); subs.add(qq)
+    h.send_response(200); h.send_header('Content-Type', 'audio/mpeg'); h.send_header('Cache-Control', 'no-store'); h.end_headers()
+    try:
+        while True:
+            c = qq.get()
+            if c is None: break
             h.wfile.write(c)
     except OSError: pass
     finally:
+        subs.discard(qq)
         with sdr_lock:
-            if sdr_procs == mine: kill_sdr()
+            if SESS['subs'] is subs and not subs and not SESS['pi']: kill_sdr()   # browser-only SDR stops when the last listener leaves
+
+def tone(hz, ms, vol=.5):  # raw s16 mono sine burst with short fades (no clicks)
+    n = int(RATE * ms / 1000); fade = max(1, min(n // 4, RATE // 200)); a = 32767 * vol
+    return b''.join(struct.pack('<h', int(a * min(1, i / fade, (n - i) / fade) * math.sin(2 * math.pi * hz * i / RATE))) for i in range(n))
+
+def silence(ms): return b'\0\0' * int(RATE * ms / 1000)
+
+def audio_info():
+    c = audio_sink()
+    return {'device': rd(AUDIO_CFG, 'auto') or 'auto', 'using': sink_name(c), 'cards': [dict(value=x['value'], label=x['label']) for x in audio_cards()],
+            'pulse': bool(pulse_cmd())}
+
+def audio(d):  # POST: {device: auto|off|pulse|<alsa>} saves the Pi speaker choice; {test: true} plays a short two-tone on it
+    if 'device' in d:
+        v = str(d['device']).strip()
+        if v not in ('auto', 'off', 'pulse') and not re.match(r'^[A-Za-z0-9_:=,.\-]{1,80}$', v): return 'bad device'
+        try: open(AUDIO_CFG, 'w').write(v)
+        except OSError as e: return f'cannot save: {e}'
+    if d.get('test'):
+        c = audio_sink()
+        if not c: return 'Pi speakers are off or no sound output was found (aplay -l)'
+        try:
+            r = subprocess.run(c, input=tone(660, 250) + silence(80) + tone(880, 250) + silence(150), capture_output=True, timeout=15)
+            return f'Test tone sent to {sink_name(c)}' + ('' if r.returncode == 0 else f' - FAILED: {r.stderr.decode(errors="replace").strip()[:200]}')
+        except (OSError, subprocess.TimeoutExpired) as e: return f'Test failed: {e}'
+    return 'Pi speakers: ' + sink_name(audio_sink())
+
+def sdr(d):  # play the SDR on the Pi's speakers and/or the browsers that listen
+    with sdr_lock:
+        if d.get('action') != 'start': kill_sdr(); return 'SDR stopped'
+        try: f = float(d['freq']); m = d.get('mode', 'wbfm')
+        except (KeyError, ValueError): return 'bad frequency'
+        if not 0.5 <= f <= 1766 or m not in ('wbfm', 'fm', 'am', 'usb', 'lsb'): return 'bad frequency/mode'
+        pi = d.get('pi'); pi = (rd(AUDIO_CFG, 'auto') != 'off') if pi is None else bool(pi)
+        e = sdr_start(f, m, pi)
+        if e and not sdr_state().get('on'): return e
+    return f'Playing {f} MHz {m}' + (f' ({e})' if e else '')
 
 # ---- 3. Network multitool
 TOOLS = {'ping': ['ping', '-c', '4', '-W', '2'], 'trace': ['traceroute', '-m', '15', '-w', '2'],
@@ -160,13 +298,53 @@ def cec_wait_ready(timeout=12):  # wait (max ~12 s) until the CEC adapter node e
     for _ in range(timeout * 2):
         d = cec_dev()
         if d:
-            o = sh(['cec-ctl', '-d', d, '--skip-info'], 5) if shutil.which('cec-ctl') else ''
+            o = sh(['cec-ctl', '-d', d], 5) if shutil.which('cec-ctl') else ''
             if not o or 'not installed' in o: time.sleep(2); return True              # no cec-ctl: a short pause is all we can do
             m = re.search(r'Physical Address\s*:\s*(\S+)', o)
             if m and m[1] != 'f.f.f.f': return True
         time.sleep(.5)
     log('CEC adapter not ready after', timeout, 's (no TV answer on the CEC pin?) - starting Kodi anyway')
     return False
+
+CEC = {'state': 'idle', 'detail': '', 'tries': 0, 'gen': 0}    # idle (Kodi not running) | waiting | ok | failed  - shown on the web page + in /api/activity
+def kodi_cec_dev():  # the /dev/cecN that Kodi really has open right now (None = Kodi never connected to a CEC adapter)
+    for pid in sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin|kodi']).split():
+        if not pid.isdigit(): continue
+        try:
+            for fd in os.listdir(f'/proc/{pid}/fd'):
+                try: t = os.readlink(f'/proc/{pid}/fd/{fd}')
+                except OSError: continue
+                if t.startswith('/dev/cec'): return t
+        except OSError: pass
+    return None
+
+def kodi_cec_log():  # what Kodi itself wrote about CEC (empty = it never even tried: libcec missing / CEC off in Kodi)
+    for k in glob.glob('/home/*/.kodi/temp/kodi.log'):
+        l = [x.split(' ', 3)[-1][:140] for x in rd(k).splitlines() if re.search(r'cec', x, re.I)]
+        if l: return ' | '.join(l[-3:])
+    return ''
+
+def cec_guard_start(reset=True):
+    if reset: CEC['tries'] = 0
+    CEC['gen'] += 1; threading.Thread(target=cec_guard, args=(CEC['gen'],), daemon=True).start()
+
+def cec_guard(gen):  # after Kodi starts: it must open the CEC adapter within 60 s. If not, SAY SO (journal + web page) and retry Kodi once
+    CEC.update(state='waiting', detail='waiting for Kodi to open the CEC adapter')
+    for _ in range(60):
+        time.sleep(1)
+        if CEC['gen'] != gen: return
+        if not kodi_running(): CEC.update(state='idle', detail=''); return
+        d = kodi_cec_dev()
+        if d: CEC.update(state='ok', detail=f'Kodi is connected to {d}'); log('Kodi CEC ok:', d); return
+    why = kodi_cec_log() or 'Kodi wrote nothing about CEC (libcec missing, or CEC switched off in Kodi: Settings > System > Input > Peripherals)'
+    log('KODI DID NOT CONNECT TO CEC:', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE (/dev/cec* missing)')
+    CEC['tries'] += 1
+    if CEC['tries'] <= 1 and glob.glob('/dev/cec*') and CEC['gen'] == gen:
+        log('restarting Kodi once to retry CEC')
+        with hdmi_lock:
+            cec_free(); cec_wait_ready(); sh(['systemctl', 'restart', 'flipos-kodi'], 60)
+        return cec_guard_start(reset=False)
+    CEC.update(state='failed', detail=why[:200] + ' - run: sudo flipos-cec')
 
 cec_lock = threading.Lock()
 def kodi_running():  # Kodi (running or starting/stopping) owns the CEC adapter: nothing else may open it meanwhile
@@ -305,7 +483,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
     if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
     log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
-    wake_cancel(); cec_free()
+    wake_cancel(); cec_free(); CEC.update(state='idle', detail='', gen=CEC['gen'] + 1)
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
@@ -322,6 +500,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
             time.sleep(.5); st = act(want)
             if st == 'active' and hdmi_up(want):
                 log(f'{want} is up after {int(time.time() - t0)} s')
+                if want == 'flipos-kodi': cec_guard_start()
                 if want == 'lightdm': wake_later(2)                                # desktop: wake the TV + select this input. Kodi does this itself over CEC
                 if want == 'lightdm': set_fix_window()
                 return True
@@ -371,21 +550,6 @@ def hdmi(d):
 
 def desktop(d): return hdmi({'mode': 'desktop' if d.get('action') == 'start' else 'off'})
 
-def sdr(d):  # play SDR audio on the Pi itself (HDMI audio / USB sound card)
-    with sdr_lock:
-        kill_sdr()
-        if d.get('action') != 'start': return 'SDR stopped'
-        try: f = float(d['freq']); m = d.get('mode', 'wbfm')
-        except (KeyError, ValueError): return 'bad frequency'
-        if not 0.5 <= f <= 1766 or m not in ('wbfm', 'fm', 'am', 'usb', 'lsb'): return 'bad frequency/mode'
-        try:
-            rf = subprocess.Popen(['rtl_fm', '-f', f'{f}M', '-M', m, '-s', '170k' if m == 'wbfm' else '24k', '-r', '48k']
-                                  + (['-E', 'deemp'] if m == 'wbfm' else []) + ['-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            ap = subprocess.Popen(['aplay', '-q', '-r', '48000', '-f', 'S16_LE', '-t', 'raw', '-c', '1', '-'], stdin=rf.stdout)
-        except FileNotFoundError: return 'rtl-sdr / alsa-utils not installed'
-        rf.stdout.close(); sdr_procs[:] = [rf, ap]; sdr_info.update(freq=f, mode=m, via='Pi audio')
-    return f'Playing {f} MHz {m}'
-
 def media(d):
     a = d.get('action')
     if a == 'kodi': return hdmi({'mode': 'kodi'})
@@ -401,11 +565,17 @@ FOX = {'starts': [], 'end': 0.0}
 def fox_state():   # scanning = one scan lately; hunting = the screen keeps rescanning (a signal is being tracked)
     now = time.time(); FOX['starts'] = st = [t for t in FOX['starts'] if now - t < 20]
     if not st and now - FOX['end'] > 12: return {'on': False}
-    return {'on': True, 'mode': 'hunting' if len(st) >= 2 else 'scanning'}
+    r = {'on': True, 'mode': 'hunting' if len(st) >= 2 else 'scanning'}
+    if now - FOX.get('at', 0) < 8: r.update(rssi=FOX['rssi'], ssid=FOX.get('ssid', ''))      # signal of the AP being hunted (the web page beeps from this)
+    return r
 
 def fox(q):
     FOX['starts'].append(time.time())
-    try: return _fox(q)
+    try:
+        r = _fox(q); b = (q.get('bssid') or [''])[0].lower()
+        m = next((x for x in r.get('aps', []) if x['bssid'] == b), None) if b else None
+        if m: FOX.update(rssi=m['rssi'], ssid=m['ssid'], bssid=b, at=time.time())
+        return r
     finally: FOX['end'] = time.time()
 
 def _fox(q):
@@ -418,7 +588,34 @@ def _fox(q):
         if m and s: aps.append({'bssid': m[1], 'ssid': n[1] if n else '', 'rssi': round(float(s[1]))})
     return {'iface': i, 'aps': aps}
 
-def activity(): return {'sdr': sdr_state(), 'fox': fox_state()}   # cheap: polled by the web page every 2 s
+def fox_beeper():  # geiger-style beeps on the Pi's speakers while a fox hunt tracks an AP: closer = higher and faster
+    proc = None
+    def stop():
+        nonlocal proc
+        if proc:
+            try: proc.stdin.close(); proc.wait(2)
+            except Exception:
+                try: proc.kill()
+                except OSError: pass
+        proc = None
+    while True:
+        try:
+            live = time.time() - FOX.get('at', 0) < 6 and not sdr_state().get('on')       # the sound card is shared: the SDR has priority
+            if not live: stop(); time.sleep(.3); continue
+            if proc is None:
+                c = audio_sink()
+                if not c: time.sleep(2); continue
+                if c[0] == 'aplay': c = alsa_cmd(c[c.index('-D') + 1], 60000)
+                proc = subprocess.Popen(c, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=open(AUDIO_LOG, 'w'))
+                time.sleep(.3)
+            if proc.poll() is not None: proc = None; time.sleep(2); continue
+            r = max(0.0, min(1.0, (FOX['rssi'] + 95) / 65.0)); gap = max(80, 1200 - 1120 * r) / 1000.0; t0 = time.time()
+            proc.stdin.write(tone(int(500 + 1000 * r) // 50 * 50, 70) + silence(gap * 1000 - 70)); proc.stdin.flush()
+            time.sleep(max(0, gap - 0.12 - (time.time() - t0)))                              # stay about real time even if the sound card takes data faster
+        except Exception as e:
+            log('fox beeper:', repr(e)); stop(); time.sleep(2)
+
+def activity(): return {'sdr': sdr_state(), 'fox': fox_state(), 'cec': {k: CEC[k] for k in ('state', 'detail')}}   # cheap: polled by the web page every 2 s
 
 # ---- Passive attack sensor: listens (never transmits) for ARP spoofing, port scans, SYN floods, rogue DHCP, new hosts
 sens = dict(run=False, iface='', alerts=[], arp={}, scans={}, dhcp=set(), me_ips=[], last={})
@@ -495,7 +692,7 @@ def ui_key(d):
 def power(d):
     return sh(['systemctl', 'reboot' if d.get('action') == 'reboot' else 'poweroff']) or 'ok'
 
-POST = {'key': ui_key, 'sensor': sensor, 'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power}
+POST = {'key': ui_key, 'sensor': sensor, 'hdmi': hdmi, 'sdr': sdr, 'router': router, 'tool': tool, 'scan': scan, 'desktop': desktop, 'media': media, 'power': power, 'audio': audio}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -515,6 +712,7 @@ class H(BaseHTTPRequestHandler):
             if u.path == '/api/status': return self.js(status())
             if u.path == '/api/fox': return self.js(fox(q))
             if u.path == '/api/activity': return self.js(activity())
+            if u.path == '/api/audio': return self.js(audio_info())
             if u.path == '/api/sensor': return self.js(sensor_status())
             if u.path == '/api/frame':
                 try:
@@ -561,6 +759,7 @@ if __name__ == '__main__':
             try: open('/run/flipos-booted', 'w').close()
             except OSError: pass
         threading.Thread(target=hdmi_watch, daemon=True).start()
+    threading.Thread(target=fox_beeper, daemon=True).start()
     print(f'flipd {VERSION} on :{PORT}  page folder: {ui_root() or "MISSING"}', flush=True)
     try: srv = ThreadingHTTPServer(('0.0.0.0', PORT), H)
     except OSError as e:

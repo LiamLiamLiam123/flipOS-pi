@@ -13,7 +13,7 @@ apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl
 
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
-for p in v4l-utils lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
+for p in v4l-utils pulseaudio-utils libcec6 libcec7 lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
   if apt-cache policy "$p" 2>/dev/null | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
 for p in $OPT; do apt-get install -y "$p" || echo "WARNING: $p failed to install"; done
@@ -44,6 +44,7 @@ cp -r "$SRC/flipd.py" "$SRC/flipdisplay.py" "$SRC/ui" /opt/flipos/
 install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
 install -m 755 "$SRC/flipos-lcdshow-cleanup.sh" /usr/local/bin/flipos-lcdshow-cleanup
 install -m 755 "$SRC/flipos-diag.sh" /usr/local/bin/flipos-diag
+install -m 755 "$SRC/flipos-cec.sh" /usr/local/bin/flipos-cec
 install -m 755 "$SRC/flipos-hdmi-size.sh" /usr/local/bin/flipos-hdmi-size
 if [ ! -f /etc/flipos/display.json ] || { grep -q '"driver": "st7789"' /etc/flipos/display.json && grep -q '"rst": 27' /etc/flipos/display.json && grep -q '"bl": 18' /etc/flipos/display.json; }; then
   [ -f /etc/flipos/display.json ] && cp /etc/flipos/display.json /etc/flipos/display.json.bak   # was the untouched old default
@@ -63,6 +64,12 @@ if [ -f "$CL" ]; then
   for t in fbcon=map:0 logo.nologo vt.global_cursor_default=0; do grep -qw -- "$t" "$CL" || sed -i "1s|\$| $t|" "$CL"; done
 fi
 # <<< console
+
+# SDR dongle: the kernel's TV-tuner drivers grab RTL-SDR sticks, then rtl_fm finds no device (= silent SDR). Keep them off.
+printf 'blacklist dvb_usb_rtl28xxu\nblacklist rtl2832\nblacklist rtl2830\nblacklist rtl2832_sdr\nblacklist r820t\n' > /etc/modprobe.d/flipos-rtl-sdr.conf
+for m in rtl2832_sdr dvb_usb_rtl28xxu rtl2832 rtl2830 r820t; do rmmod "$m" 2>/dev/null || true; done
+# the user's PipeWire/PulseAudio (Bluetooth speakers, desktop sound) keeps running without a login, so FlipOS can play through it
+loginctl enable-linger flip 2>/dev/null || true
 
 # SPI on for the GPIO screen
 CT=/boot/firmware/config.txt; [ -f "$CT" ] || CT=/boot/config.txt
@@ -187,5 +194,6 @@ systemctl enable flipos-console flipos-daemon flipos-display
 [ -d /run/systemd/system ] && systemctl is-active --quiet flipos-kodi && systemctl restart flipos-kodi || true   # Kodi picks up the touch rule on its next start   # restart so re-running the installer applies updates
 
 echo; echo "FlipOS installed. Edit /etc/flipos/display.json to match your screen/buttons, then: sudo reboot"
+echo "Sound: web page > 'Pi out' picks the speakers (automatic / USB / HDMI / Bluetooth); Test button plays a tone. CEC check: sudo flipos-cec"
 echo "Web UI (optional, from another device): http://flipos.local:8080/?token=$(cat /etc/flipos/token)"
 sleep 2; curl -s -o /dev/null -w "Web UI self-test: HTTP %{http_code} (want 200)\n" http://127.0.0.1:8080/ 2>/dev/null || echo "Web UI self-test: daemon not answering yet - check: sudo journalctl -u flipos-daemon -n 30"

@@ -31,8 +31,15 @@ button:active{transform:translateY(1px);background:#3d3d44}
 .p.on::before{content:"\25CF ";animation:bl 1.2s ease-in-out infinite}@keyframes bl{50%{opacity:.25}}
 #act{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;min-height:22px}
 small{max-width:520px;text-align:center;line-height:1.6;color:#6a6a70}
+.p.bad{color:#fff;background:#c0392b;border-color:#c0392b}.p.wait{color:#ff8200;border-color:#ff8200}
+#snd{width:100%;max-width:520px;border:1px solid #2c2c32;border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:#111114}
+#snd .r{display:flex;gap:8px;align-items:center;flex-wrap:wrap}#snd b{color:var(--o);min-width:64px}
+#snd input,#snd select{background:#0c0c0e;color:#c9c9cf;border:1px solid #38383e;border-radius:8px;padding:6px 8px;font:inherit;min-width:0}
+#snd input[type=number]{width:92px}#snd input[type=checkbox]{width:auto}#snd input[type=range]{padding:0;width:90px}
+#snd button{padding:6px 12px}#sndmsg{min-height:16px;color:#9a9aa2;word-break:break-word}
+#lvl{height:8px;flex:1;min-width:80px;background:#1b1b1f;border-radius:4px;overflow:hidden}#lvl i{display:block;height:100%;width:0;background:var(--o);transition:width .3s}
 </style>
-<div id="act" title="What the Pi is doing right now"><span class="p" id="p-sdr">SDR off</span><span class="p" id="p-fox">Fox Hunt off</span></div>
+<div id="act" title="What the Pi is doing right now"><span class="p" id="p-sdr">SDR off</span><span class="p" id="p-fox">Fox Hunt off</span><span class="p" id="p-cec" hidden></span></div>
 <div id="dev">
  <div id="bezel"><img id="lcd" alt="Flipper OS screen" width="720" height="480"><div id="err" hidden>Can't reach the Pi.<br>Open this page as http://flipos.local:8080/?token=… (token: sudo cat /etc/flipos/token)</div></div>
  <div id="sk"><button data-k="esc">ESC</button><button data-k="view">VIEW</button><button data-k="power">⏻</button><button data-k="edit">EDIT</button><button data-k="run">RUN</button></div>
@@ -40,6 +47,16 @@ small{max-width:520px;text-align:center;line-height:1.6;color:#6a6a70}
   <div id="dp"><i></i><button data-k="up">▲</button><i></i><button data-k="left">◀</button><button class="c" data-k="run">OK</button><button data-k="right">▶</button><i></i><button data-k="down">▼</button><i></i></div>
   <div id="side"><button data-k="esc">BACK</button><button data-k="home">APPS</button></div>
  </div>
+</div>
+<div id="snd">
+ <div class="r"><b>Sound</b><label><input type="checkbox" id="web"> in this browser</label><label>vol <input type="range" id="vol" min="0" max="1" step=".05"></label></div>
+ <div class="r"><b>Pi out</b><select id="aout"></select><button id="atest">Test</button></div>
+ <div class="r"><b>SDR</b><input type="number" id="sf" value="98.0" step="0.1" min="0.5" max="1766"> MHz
+  <select id="sm"><option value="wbfm">FM broadcast</option><option value="fm">NFM</option><option value="am">AM</option><option value="usb">USB</option><option value="lsb">LSB</option></select>
+  <button id="sdrgo">&#9654; Play</button><button id="sdrstop">&#9632; Stop</button></div>
+ <div class="r"><b>Fox</b><button id="foxscan">Scan</button><select id="foxsel"></select><button id="foxgo">Hunt</button></div>
+ <div class="r"><b></b><span id="foxst">beeps get faster and higher as you get closer</span><div id="lvl"><i></i></div></div>
+ <div id="sndmsg"></div>
 </div>
 <small>This is the same screen as the one on your Pi. Click the screen or use the buttons. Keyboard: arrows, Enter = Run/OK, Esc, Backspace; E = Edit, V = View, R = Run. In text prompts just type.</small>
 <script>
@@ -64,12 +81,55 @@ async function act(){   // is the SDR playing / is a Fox Hunt running?
  try{
   const r=await fetch('/api/activity',{headers:{'X-Token':tok},cache:'no-store'});if(!r.ok)throw 0;
   const a=await r.json(),s=a.sdr||{},f=a.fox||{},ps=$('#p-sdr'),pf=$('#p-fox');
-  ps.className='p'+(s.on?' on':'');ps.textContent=s.on?'SDR '+Number(s.freq).toFixed(3)+' MHz '+String(s.mode||'').toUpperCase()+(s.via=='browser'?' (browser)':''):'SDR off';
+  ps.className='p'+(s.on?' on':'');ps.textContent=s.on?'SDR '+Number(s.freq).toFixed(3)+' MHz '+String(s.mode||'').toUpperCase()+(s.via?' ('+s.via+')':''):'SDR off';
+  syncSdr(s);lastFox=f.rssi!=null?{rssi:f.rssi,t:Date.now()}:null;
+  const c=a.cec||{},pc=$('#p-cec');pc.hidden=!c.state||c.state=='idle';pc.title=c.detail||'';
+  pc.className='p'+(c.state=='ok'?' on':c.state=='failed'?' bad':' wait');pc.textContent=c.state=='ok'?'Kodi CEC connected':c.state=='failed'?'Kodi CEC NOT connected (hover / sudo flipos-cec)':'Kodi CEC connecting...';
   pf.className='p'+(f.on?' on':'');pf.textContent=f.on?(f.mode=='hunting'?'Fox Hunt: hunting':'Fox Hunt: scanning'):'Fox Hunt off';
  }catch(e){}
- setTimeout(act,2000)}
+ setTimeout(act,1000)}
 act();
 $('#lcd').addEventListener('click',e=>{const r=e.target.getBoundingClientRect();post({x:Math.floor((e.clientX-r.left)/r.width*LW),y:Math.floor((e.clientY-r.top)/r.height*LH)})});
+/* ---------- sound: SDR + fox hunt in the browser, and the Pi's speakers ---------- */
+const J=(p,b)=>fetch('/api/'+p,{method:b?'POST':'GET',headers:{'X-Token':tok},body:b?JSON.stringify(b):undefined}).then(r=>r.ok?r.json():Promise.reject(r.status));
+const msg=t=>{$('#sndmsg').textContent=t||''};
+const au=new Audio(),SIL='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+let ac=null,webOn=false,vol=.8,playing='',tryAt=0,lastFox=null,hunting=false;
+try{webOn=localStorage.getItem('fsnd')=='1';vol=+(localStorage.getItem('fvol')||.8)}catch(e){}
+$('#web').checked=webOn;$('#vol').value=vol;au.volume=vol;
+function unlock(){   // browsers only allow sound after a click: do the click-time setup here
+ try{ac=ac||new(window.AudioContext||window.webkitAudioContext)();if(ac.resume)ac.resume()}catch(e){}
+ try{au.src=SIL;au.play().catch(()=>{})}catch(e){};playing=''}
+$('#web').onchange=e=>{webOn=e.target.checked;try{localStorage.setItem('fsnd',webOn?'1':'0')}catch(x){}
+ if(webOn)unlock();else{au.pause();au.removeAttribute('src');au.load();playing=''}};
+$('#vol').oninput=e=>{vol=+e.target.value;au.volume=vol;try{localStorage.setItem('fvol',vol)}catch(x){}};
+function syncSdr(s){   // keep the browser's audio in step with whatever the SDR is doing (started here or on the Pi screen)
+ if(!webOn||!s.on){if(playing){au.pause();au.removeAttribute('src');au.load();playing=''}return}
+ const k=s.freq+'/'+s.mode,now=Date.now();
+ if((playing!=k||au.ended||au.error)&&now-tryAt>2500){tryAt=now;playing=k;au.src='/sdr/stream.mp3?token='+encodeURIComponent(tok)+'&_='+now;au.volume=vol;
+  au.play().catch(()=>msg('The browser blocked sound: tick "in this browser" again (needs a click).'))}}
+function beep(hz){if(!ac)return;const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;o.frequency.value=hz;g.gain.value=0;o.connect(g);g.connect(ac.destination);
+ g.gain.linearRampToValueAtTime(.6*vol,t+.01);g.gain.linearRampToValueAtTime(0,t+.07);o.start(t);o.stop(t+.09)}
+(function beepLoop(){   // geiger beeps: stronger signal = higher + faster
+ if(webOn&&ac&&lastFox&&Date.now()-lastFox.t<7000){const r=Math.max(0,Math.min(1,(lastFox.rssi+95)/65));beep(500+1000*r);$('#lvl i').style.width=Math.round(r*100)+'%';setTimeout(beepLoop,Math.max(80,1200-1120*r))}
+ else{$('#lvl i').style.width='0';setTimeout(beepLoop,250)}})();
+$('#sdrgo').onclick=async()=>{if(webOn)unlock();msg('Starting...');try{msg((await J('sdr',{action:'start',freq:+$('#sf').value,mode:$('#sm').value})).out)}catch(e){msg('Error '+e)}};
+$('#sdrstop').onclick=async()=>{try{msg((await J('sdr',{action:'stop'})).out)}catch(e){}};
+$('#foxscan').onclick=async()=>{msg('Scanning WiFi (a few seconds)...');try{const r=await J('fox'),a=(r.aps||[]).sort((x,y)=>y.rssi-x.rssi);
+ $('#foxsel').innerHTML=a.map(x=>`<option value="${x.bssid}">${(x.ssid||x.bssid).replace(/</g,'&lt;')} (${x.rssi} dBm)</option>`).join('');msg(a.length?a.length+' networks':'No networks found')}catch(e){msg('Scan failed '+e)}};
+$('#foxgo').onclick=async()=>{
+ if(hunting){hunting=false;$('#foxgo').textContent='Hunt';$('#foxst').textContent='stopped';return}
+ const b=$('#foxsel').value;if(!b){msg('Press Scan first, then pick a network');return}
+ if(webOn)unlock();hunting=true;$('#foxgo').textContent='Stop';msg('');
+ while(hunting){try{const r=await J('fox?bssid='+encodeURIComponent(b)),m=(r.aps||[]).find(x=>x.bssid==b);
+  $('#foxst').textContent=m?m.rssi+' dBm '+(m.rssi>-45?'HOT!':m.rssi>-60?'warm':m.rssi>-75?'cool':'cold'):'not visible right now'}catch(e){await new Promise(r=>setTimeout(r,1500))}
+  await new Promise(r=>setTimeout(r,600))}};   // never hammer the Pi: at most one scan per ~0.6 s plus the scan time itself
+async function loadAudio(){try{const a=await J('audio'),o=$('#aout');
+ o.innerHTML='<option value="auto">Pi speakers: automatic</option><option value="off">Pi speakers: off (browser only)</option>'+(a.pulse?'<option value="pulse">Pi: PipeWire / Bluetooth</option>':'')+
+  a.cards.map(c=>`<option value="${c.value}">Pi: ${c.label.replace(/</g,'&lt;')}</option>`).join('');o.value=a.device;if(o.value!=a.device)o.value='auto';o.title='now using: '+a.using}catch(e){}}
+$('#aout').onchange=async e=>{try{msg((await J('audio',{device:e.target.value})).out)}catch(x){msg('Error '+x)}loadAudio()};
+$('#atest').onclick=async()=>{try{msg((await J('audio',{test:true})).out)}catch(x){msg('Error '+x)}};
+loadAudio();
 document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>post({k:b.dataset.k}));
 addEventListener('keydown',e=>{
  if(e.ctrlKey||e.metaKey||e.altKey)return;
