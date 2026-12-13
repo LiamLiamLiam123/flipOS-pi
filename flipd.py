@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
-import contextlib, glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
+import glob, json, os, re, shutil, socket, struct, subprocess, threading, time, urllib.request
 VERSION = '2026-12-12b'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
@@ -140,121 +140,14 @@ def cec_dev():  # Pi 5: HDMI-A-1 -> /dev/cec0, HDMI-A-2 -> /dev/cec1
         if os.path.exists(dev) and any(rd(p) == 'connected' for p in glob.glob(f'/sys/class/drm/card*-{conn}/status')): return dev
     return None
 
-cec_lock = threading.Lock(); WAKE = None
+WAKE = None
 def log(*a): print('hdmi:', *a, flush=True)   # shows in: journalctl -u flipos-daemon
 
-def kodi_active():  # Kodi owns the CEC adapter while it runs (its TV-remote control) - nothing else may open it then
-    return sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating')
-
-# TV remote -> Kodi: by default Kodi uses CEC itself (FlipOS never touches CEC while Kodi runs).
-# Opt-in alternative: /etc/flipos/cec.mode = bridge -> FlipOS owns the adapter (one cec-client) and types the remote's keys through a virtual
-# keyboard (uinput). Kodi then cannot open CEC and shows 'could not initialise' - only use it if Kodi's own CEC does not work.
-CEC_MODE = '/etc/flipos/cec.mode'; CEC_FLAG = os.environ.get('FLIPOS_CEC_FLAG', '/run/flipos-cec-bridge'); CEC_BIN = 'cec-client'
-CEC_KEYS = {0x00: 'KEY_ENTER', 0x01: 'KEY_UP', 0x02: 'KEY_DOWN', 0x03: 'KEY_LEFT', 0x04: 'KEY_RIGHT',    # CEC remote code -> keyboard key (Kodi's default keymap)
-            0x09: 'KEY_HOME', 0x0A: 'KEY_C', 0x0B: 'KEY_C', 0x0D: 'KEY_BACKSPACE', 0x2B: 'KEY_ENTER',   # root menu = home, setup/contents = context menu, exit = back
-            0x20: 'KEY_0', 0x21: 'KEY_1', 0x22: 'KEY_2', 0x23: 'KEY_3', 0x24: 'KEY_4', 0x25: 'KEY_5', 0x26: 'KEY_6', 0x27: 'KEY_7', 0x28: 'KEY_8', 0x29: 'KEY_9',
-            0x30: 'KEY_PAGEUP', 0x31: 'KEY_PAGEDOWN', 0x37: 'KEY_PAGEUP', 0x38: 'KEY_PAGEDOWN', 0x35: 'KEY_I',
-            0x44: 'KEY_P', 0x45: 'KEY_X', 0x46: 'KEY_SPACE', 0x48: 'KEY_R', 0x49: 'KEY_F', 0x4B: 'KEY_DOT', 0x4C: 'KEY_COMMA'}
-BR = {'proc': None, 'ui': None, 'ec': None, 'down': None, 'seen': 0.0, 'want': False, 'last': 0.0, 'kl': threading.Lock()}
-
-def make_uinput():
-    from evdev import UInput, ecodes
-    return UInput({ecodes.EV_KEY: sorted({getattr(ecodes, k) for k in CEC_KEYS.values()})}, name='FlipOS CEC remote'), ecodes
-
-def bridge_alive():
-    p = BR['proc']; return bool(p and p.poll() is None)
-
-def bridge_cmd(text):   # commands for cec-client: "on 0", "standby 0", "as"
-    try: BR['proc'].stdin.write(text + '\n'); BR['proc'].stdin.flush(); return True
-    except (OSError, ValueError, AttributeError): return False
-
-def _key(k, down):      # caller holds BR['kl']
-    ui = BR['ui']
-    if ui is None: return
-    try: ui.write(BR['ec'].EV_KEY, k, 1 if down else 0); ui.syn()
-    except OSError: pass
-    BR['down'] = k if down else None
-
-def bridge_key(code, pressed):
-    name = CEC_KEYS.get(code)
-    if not name: return
-    k = getattr(BR['ec'], name)
-    with BR['kl']:
-        if pressed:
-            BR['seen'] = time.time()
-            if BR['down'] == k: return                      # the TV repeats "pressed" while a button is held: the compositor repeats the key itself
-            if BR['down'] is not None: _key(BR['down'], False)
-            _key(k, True)
-        elif BR['down'] == k: _key(k, False)
-
-def _bridge_read(p, ready, done):
-    for line in p.stdout:
-        line = line.strip(); m = re.match(r'key (pressed|released): .*\(([0-9a-fA-F]+)\)', line)
-        if m:
-            bridge_key(int(m[2], 16), m[1] == 'pressed')
-            if m[1] == 'pressed': log('cec: remote ' + line)
-        elif line:
-            if 'waiting for input' in line: ready.set()
-            log('cec:', line[:200])
-    done.set()                                      # cec-client's output ended: it exited
-    with BR['kl']:
-        if BR['down'] is not None: _key(BR['down'], False)
-
-def _bridge_watchdog(p):   # a lost "released" must never leave a key stuck down
-    while p.poll() is None:
-        time.sleep(.1)
-        with BR['kl']:
-            if BR['down'] is not None and time.time() - BR['seen'] > .6: _key(BR['down'], False)
-
-def bridge_start():     # True = FlipOS owns CEC (remote works through the virtual keyboard); False = Kodi must use CEC itself
-    if rd(CEC_MODE, 'kodi') != 'bridge': return False       # default: Kodi uses CEC itself; the bridge is opt-in
-    if bridge_alive(): return True
-    d = cec_dev()
-    if not d: log('cec: no CEC adapter on a connected port'); return False
-    ready, done = threading.Event(), threading.Event()
-    with cec_lock:      # waits for a running one-shot cec-client to finish
-        bridge_stop()
-        try: ui, ec = make_uinput()
-        except Exception as e: log('cec: cannot create the virtual keyboard (' + repr(e) + ') - Kodi uses CEC itself'); return False
-        try: p = subprocess.Popen([CEC_BIN, '-d', '1', '-t', 'p', '-o', 'FlipOS', d], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        except OSError as e: ui.close(); log('cec: cec-client failed to start:', repr(e)); return False
-        BR.update(proc=p, ui=ui, ec=ec, down=None, want=True, last=time.time())
-        try: open(CEC_FLAG, 'w').write('1')                 # flipos-cec-perm: adapters root-only so Kodi leaves CEC alone
-        except OSError: pass
-        for f, a in ((_bridge_read, (p, ready, done)), (_bridge_watchdog, (p,))): threading.Thread(target=f, args=a, daemon=True).start()
-    t0 = time.time()
-    while time.time() - t0 < 15 and not done.is_set():
-        if ready.wait(.5) or time.time() - t0 > 8: break    # cec-client prints "waiting for input" when it is connected to the adapter
-    if done.is_set() or p.poll() is not None: log('cec: cec-client exited right away - Kodi uses CEC itself'); bridge_stop(); return False
-    log('cec: remote bridge running on', d); bridge_cmd('on 0'); bridge_cmd('as')   # wake the TV and select this input
-    return True
-
-def bridge_stop():
-    BR['want'] = False; p = BR['proc']; BR['proc'] = None
-    try: os.remove(CEC_FLAG)
-    except OSError: pass
-    if p and p.poll() is None:
-        try: p.stdin.write('q\n'); p.stdin.flush()
-        except (OSError, ValueError): pass
-        try: p.wait(3)
-        except subprocess.TimeoutExpired: p.kill(); p.wait()
-    with BR['kl']:
-        if BR['down'] is not None: _key(BR['down'], False)
-        ui = BR['ui']; BR['ui'] = None
-    if ui:
-        try: ui.close()
-        except OSError: pass
-
 def cec(cmd):
-    with cec_lock:
-        if bridge_alive(): return 'sent' if bridge_cmd(cmd) else None   # the bridge owns the adapter
-        # a second CEC client (cec-client) next to Kodi takes the adapter away from it: Kodi's CEC then fails to start and the TV remote
-        # stops controlling Kodi (only the touch screen works). So never touch CEC while Kodi runs.
-        if kodi_active(): return None
-        d = cec_dev()
-        return sh([CEC_BIN, '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
+    d = cec_dev()
+    return sh(['cec-client', '-s', '-d', '1'] + ([d] if d else []), 25, cmd)
 
-def tv_wake():  # wake the TV and make the Pi the active source (desktop: afterwards; Kodi: BEFORE Kodi starts - Kodi then owns CEC)
+def tv_wake():  # Kodi sends "standby" to the TV when it quits; wake the TV again and make the Pi the active source
     cec('on 0'); cec('as')
 
 def wake_later(delay):
@@ -373,7 +266,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
     if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
     log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
-    wake_cancel(); bridge_stop()
+    wake_cancel()
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break
@@ -381,17 +274,16 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
     if not want: return True
     if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
-    if want == 'flipos-kodi': bridge_start()                                         # CEC stays with Kodi (it wakes the TV and takes the remote itself) unless the opt-in bridge is set
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
-        with (cec_lock if want == 'flipos-kodi' else contextlib.nullcontext()):      # no stray cec-client may grab the adapter while Kodi opens it
-            sh(['systemctl', 'start', want], 40)
+        sh(['systemctl', 'start', want], 40)
         t0 = time.time()
         while time.time() - t0 < WAIT_UP[want]:                                      # a slow start is waited for, not killed and restarted
             time.sleep(.5); st = act(want)
             if st == 'active' and hdmi_up(want):
                 log(f'{want} is up after {int(time.time() - t0)} s')
-                if want == 'lightdm': set_fix_window(); wake_later(2)               # wake the TV and select this input (Kodi did that before it started)
+                wake_later(2)                                                       # wake the TV and select this input
+                if want == 'lightdm': set_fix_window()
                 return True
             if st in ('failed', 'inactive'): break                                   # it died: no point waiting any longer
         log(f'{want} did not come up (attempt {attempt + 1}, state {act(want)})')
@@ -416,7 +308,6 @@ def hdmi_watch():  # plug in a monitor -> Kodi or desktop appears; unplug -> sto
             if c and not prev_c: set_fix_window()
             prev_c = c; prev_eff = eff
             if time.time() < HDMI_FIX_UNTIL: hdmi_mode_fix()   # no-op unless the size is not the monitor's preferred one
-            if BR['want'] and not bridge_alive() and time.time() - BR['last'] > 10: log('cec: bridge stopped, restarting'); bridge_start()
             cur = (eff, rd(HDMI_MODE, 'desktop'))
             force = hdmi_force.is_set(); hdmi_force.clear()
             if force or cur != last:
@@ -462,11 +353,6 @@ def media(d):
     if a == 'stop': sh(['systemctl', 'stop', 'plexmediaserver']); return hdmi({'mode': 'off'})
     cmd = {'tv_on': 'on 0', 'tv_off': 'standby 0', 'tv_active': 'as'}.get(a)
     if not cmd: return 'bad request'
-    if bridge_alive(): return 'sent' if bridge_cmd(cmd) else 'CEC bridge is not answering'
-    if kodi_active():   # Kodi has the CEC adapter: ask Kodi, never open a second CEC client next to it
-        r = sh(['kodi-send', '--action=' + {'tv_on': 'CECActivateSource', 'tv_active': 'CECActivateSource', 'tv_off': 'CECStandby'}[a]], 10)
-        if 'not installed' in r: return 'Kodi owns the CEC port. Use the TV remote / Kodi for this (sudo apt install kodi-eventclients-kodi-send lets this menu do it too)'
-        return 'asked Kodi to do it (CEC)'
     return cec(cmd) or 'sent'
 
 # ---- 7. Fox hunting: RSSI of visible APs (use an external adapter on wlan1 if present)
@@ -610,8 +496,6 @@ class H(BaseHTTPRequestHandler):
         self.js({'out': POST[u.path[5:]](d)})
 
 if __name__ == '__main__':
-    try: os.remove(CEC_FLAG)                                 # a CEC-bridge flag left over from before a restart would keep Kodi away from the adapters
-    except OSError: pass
     if os.path.exists(HDMI_MODE):
         if not os.path.exists('/run/flipos-booted'):        # first start since power-on: HDMI always boots into the default (desktop), not into whatever was used last
             b = rd('/etc/flipos/hdmi.boot', 'desktop')
