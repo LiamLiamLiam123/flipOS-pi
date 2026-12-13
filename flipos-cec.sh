@@ -50,23 +50,6 @@ else echo "Kodi is not running (it starts when a monitor/TV is plugged in and HD
 echo "other programs holding a CEC adapter:"; fuser -v /dev/cec* 2>&1 | head -6
 echo "## kodi.log CEC lines"; n=0; for k in /home/*/.kodi/temp/kodi.log; do [ -f "$k" ] && { n=1; echo "--- $k"; grep -iE "cec|libcec" "$k" | tail -30; }; done; [ $n = 0 ] && echo "no kodi.log yet"
 for k in /home/*/.kodi/temp/kodi.log; do [ -f "$k" ] && echo "Kodi 'could not opening a connection to the CEC adapter' count: $(grep -ci 'could not opening a connection to the CEC' "$k")  (>0 = Kodi's CEC failed; it retries every ~20 s)"; done
-for k in /home/*/.kodi/temp/kodi.log; do [ -f "$k" ] && grep -qi 'errno=16' "$k" && echo ">>> errno=16 (EBUSY) in $k: another program holds the CEC adapter open, so Kodi cannot take it. Holders right now: $(fuser -v /dev/cec* 2>&1 | tr '\n' ' ')"; done
-echo "## EDID CEC address per connected port (none = the screen gives the Pi no CEC address; CEC cannot work on that port)"
-for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status 2>/dev/null)" = connected ] && python3 - "$d/edid" "$(basename $d)" <<'PYE'
-import sys
-try: e=open(sys.argv[1],'rb').read()
-except OSError: print(sys.argv[2],': EDID unreadable'); sys.exit()
-for off in range(128,len(e),128):
-    b=e[off:off+128]
-    if len(b)==128 and b[0]==2 and b[2]>4:
-        i=4
-        while i<b[2]:
-            tag,ln=b[i]>>5,b[i]&31
-            if tag==3 and ln>=5 and b[i+1:i+4]==bytes([3,12,0]): print(sys.argv[2],': CEC address %d.%d.%d.%d'%(b[i+4]>>4,b[i+4]&15,b[i+5]>>4,b[i+5]&15)); sys.exit()
-            i+=ln+1
-print(sys.argv[2],': NO CEC address in the EDID')
-PYE
-done
 echo "(no CEC lines at all above = Kodi never tried: libcec missing, or CEC turned off in Kodi > Settings > System > Input > Peripherals)"
 echo "## flipos-daemon CEC messages"; journalctl -u flipos-daemon -n 200 --no-pager 2>/dev/null | grep -iE "cec" | tail -12
 if [ -z "$KP" ] && command -v cec-client >/dev/null; then

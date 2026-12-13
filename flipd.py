@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-13g'
+VERSION = '2026-12-13f'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -340,59 +340,26 @@ def kodi_cec_log():  # what Kodi itself wrote about CEC
 def cec_guard_start():
     CEC['gen'] += 1; threading.Thread(target=cec_guard, args=(CEC['gen'],), daemon=True).start()
 
-def edid_cec_addr(port):  # the CEC physical address this HDMI port's screen gives the Pi (HDMI vendor block in its EDID); '' = none, then the adapter stays f.f.f.f and Kodi can never connect
-    for p in glob.glob(f'/sys/class/drm/card*-{port}/edid'):
-        try: e = open(p, 'rb').read()
-        except OSError: continue
-        for off in range(128, len(e), 128):
-            b = e[off:off + 128]
-            if len(b) < 128 or b[0] != 2 or b[2] <= 4: continue
-            i = 4
-            while i < b[2]:
-                tag, ln = b[i] >> 5, b[i] & 31
-                if tag == 3 and ln >= 5 and b[i + 1:i + 4] == bytes([3, 12, 0]): return '%d.%d.%d.%d' % (b[i + 4] >> 4, b[i + 4] & 15, b[i + 5] >> 4, b[i + 5] & 15)
-                i += ln + 1
-    return ''
-
-CEC_MAX_RECOVER = 2      # automatic Kodi restarts per start when Kodi never got hold of a CEC adapter (only in the first 3 minutes: nobody is using Kodi yet)
-def kodi_recover(gen):   # stop Kodi, free every CEC adapter, re-read the screen's EDID, start Kodi again
-    with hdmi_lock:
-        if CEC['gen'] != gen or not kodi_running(): return     # HDMI was switched meanwhile: leave it alone
-        CEC['recov'] = CEC.get('recov', 0) + 1
-        log(f'cec: Kodi has no CEC adapter - restarting Kodi (try {CEC["recov"]} of {CEC_MAX_RECOVER})')
-        sh(['systemctl', 'stop', 'flipos-kodi'], 40); time.sleep(HDMI_SETTLE)
-        cec_free(); cec_wait_phys()
-        sh(['systemctl', 'reset-failed', 'flipos-kodi']); sh(['systemctl', 'start', 'flipos-kodi'], 40)
-        cec_guard_start()                                       # new generation: the old guard thread ends
-
-def cec_guard(gen):  # truth = does Kodi keep a CEC adapter open (libcec closes a failed open again within milliseconds). The kodi.log is only used to explain a failure.
+def cec_guard(gen):  # failed = Kodi keeps failing to open the adapter of the port that HAS the screen; the hidden/unused adapter is expected to log 1 error per ~20 s
     CEC.update(state='waiting', detail='waiting for Kodi to open the CEC adapter')
-    t0 = time.time(); seen = miss = 0
+    t0 = time.time()
     while True:
         time.sleep(4)
         if CEC['gen'] != gen: return
         if not kodi_running(): CEC.update(state='idle', detail=''); return
         try: hid = int(rd('/run/flipos-cec-hidden', '0') or 0)
         except ValueError: hid = 0
-        dev = kodi_cec_dev(); age = time.time() - t0
-        seen, miss = (seen + 1, 0) if dev else (0, miss + 1)
-        if seen >= 2:                                           # open on two polls in a row = connected
-            CEC.update(state='ok', detail=f'Kodi has {dev} open' + (' (the unused port\'s adapter is hidden; Kodi may still show a harmless "failed to initialise" for it)' if hid else '')); continue
-        if CEC['state'] == 'ok' and miss < 3: continue          # a short gap while Kodi reconnects is not a failure
-        if age < 30: continue                                   # Kodi is still starting
-        d = cec_dev(); phys = edid_cec_addr(cec_port(d)) if d else None
-        if d and phys == '':                                    # the screen never told the Pi its CEC address: Kodi cannot connect, restarting does not help
-            if CEC.get('kicks', 0) < 5: hdmi_redetect(); CEC['kicks'] = CEC.get('kicks', 0) + 1     # re-read the EDID a few times only
-            if CEC['state'] != 'failed': log('cec: the screen\'s EDID has no HDMI vendor block, so the Pi has no CEC address on', cec_port(d))
-            CEC.update(state='failed', detail='the screen gives the Pi no CEC address (no HDMI vendor block in its EDID): CEC cannot work on this port/screen. Try the other HDMI port, avoid HDMI switches/adapters, turn CEC on in the TV - run: sudo flipos-cec test')
-            continue
-        n = kodi_cec_errors(); why = kodi_cec_log() or 'Kodi cannot open the CEC adapter'
-        if age >= 45 and (n or age >= 90):
-            if CEC.get('recov', 0) < CEC_MAX_RECOVER and age < 180 and time.time() - t0 < 180:
-                CEC.update(state='waiting', detail=f'Kodi could not open the CEC adapter - restarting Kodi (try {CEC.get("recov", 0) + 1} of {CEC_MAX_RECOVER})')
-                threading.Thread(target=kodi_recover, args=(gen,), daemon=True).start(); return
+        n, dev = kodi_cec_errors(), kodi_cec_dev()
+        if dev and CEC['state'] != 'ok' and cec_phys(dev) == 'f.f.f.f':        # no physical address: Kodi can never connect. Re-read the screen's EDID; Kodi retries every ~20 s
+            hdmi_redetect(); CEC['kicks'] = CEC.get('kicks', 0) + 1
+            CEC.update(state='waiting', detail='the screen has not given the Pi its CEC address yet (EDID); re-reading it (' + str(CEC['kicks']) + ')'); continue
+        if n > 3 * hid:      # more errors than the hidden adapter(s) alone can explain (1 per ~20 s each = at most 3 per 45 s)
+            why = kodi_cec_log() or 'Kodi cannot open the CEC adapter'
             if CEC['state'] != 'failed': log('KODI CANNOT OPEN THE CEC ADAPTER:', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE')
-            CEC.update(state='failed', detail='Kodi cannot open the CEC adapter of the port with the screen: ' + why[:140] + ' - run: sudo flipos-cec test')
+            CEC.update(state='failed', detail=f'Kodi cannot open the CEC adapter of the port with the screen ({n} errors in 45 s): ' + why[:120] + ' - run: sudo flipos-cec test')
+        elif dev and time.time() - t0 > 25:
+            CEC.update(state='ok', detail=f'Kodi has {dev} open' + (' (the unused port\'s adapter is hidden; Kodi may still show a harmless "failed to initialise" for it)' if hid else ''))
+        elif time.time() - t0 > 90 and not dev: CEC.update(state='failed', detail='Kodi never opened a CEC adapter - run: sudo flipos-cec test')
 
 def kodi_running():  # only used for the CEC status pill
     if sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating', 'deactivating'): return True
@@ -418,18 +385,7 @@ def cec_wait_phys(timeout=24):  # before Kodi starts: make sure the adapter has 
         hdmi_redetect(); time.sleep(3)
     return not d or cec_phys(d) != 'f.f.f.f'
 
-def cec_free():   # before Kodi starts nothing else may hold a CEC adapter: a second holder makes libcec fail with "CEC_S_MODE failed - errno=16" (EBUSY) and Kodi never connects
-    sh(['/usr/local/bin/flipos-cec-perm', 'release'])         # un-hide the adapters first, so a /dev/null bind-mount is never mistaken for an adapter
-    sh(['pkill', '-x', 'cec-client|cec-ctl|cec-follower|cec-compliance'])
-    me = str(os.getpid())
-    for pid in os.listdir('/proc'):
-        if not pid.isdigit() or pid == me: continue
-        try:
-            if any(os.readlink(f'/proc/{pid}/fd/{fd}').startswith('/dev/cec') for fd in os.listdir(f'/proc/{pid}/fd')):
-                log('cec: pid', pid, rd(f'/proc/{pid}/comm'), 'holds a CEC adapter - ending it so Kodi can use it')
-                os.kill(int(pid), 9)
-        except (OSError, ValueError): pass
-    time.sleep(.3)
+def cec_free(): sh(['pkill', '-x', 'cec-client'])       # a leftover cec-client would keep Kodi from opening the adapter
 
 def cec(*cmds):
     if kodi_running(): return None                        # Kodi owns the adapter: a second CEC client makes Kodi's \"could not open a connection to the CEC adapter\"
@@ -556,7 +512,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     on = [u for u in ('flipos-kodi', 'lightdm') if act(u) in ('active', 'activating')]
     if on == ([want] if want else []) and (not force or not want or hdmi_up(want)): return True   # already showing exactly this: never touch a working screen
     log(f'switching to {want or "nothing"} (mode={mode}, running={on})')
-    wake_cancel(); CEC.update(state='idle', detail='', gen=CEC['gen'] + 1, recov=0, kicks=0)
+    wake_cancel(); CEC.update(state='idle', detail='', gen=CEC['gen'] + 1)
     for u in ('flipos-kodi', 'lightdm'): sh(['systemctl', 'stop', u], 40)            # 1. switch everything off first
     for _ in range(30):                                                              # 2. wait until both are really down
         if all(act(u) not in ('active', 'activating', 'deactivating') for u in ('flipos-kodi', 'lightdm')): break

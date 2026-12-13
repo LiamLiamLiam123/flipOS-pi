@@ -14,8 +14,7 @@ apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
 for p in v4l-utils pulseaudio-utils libcec6 libcec7 lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
-  pol=$(apt-cache policy "$p" 2>/dev/null || true)       # capture first: with pipefail, 'apt-cache | grep -q' fails on SIGPIPE and wrongly reports installed packages as unavailable
-  if printf '%s\n' "$pol" | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
+  if apt-cache policy "$p" 2>/dev/null | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
 for p in $OPT; do apt-get install -y "$p" || echo "WARNING: $p failed to install"; done
 [ -n "$SKIP" ] && echo "Not available on this release (skipped):$SKIP"
