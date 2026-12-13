@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-13e'
+VERSION = '2026-12-13f'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -350,6 +350,9 @@ def cec_guard(gen):  # failed = Kodi keeps failing to open the adapter of the po
         try: hid = int(rd('/run/flipos-cec-hidden', '0') or 0)
         except ValueError: hid = 0
         n, dev = kodi_cec_errors(), kodi_cec_dev()
+        if dev and CEC['state'] != 'ok' and cec_phys(dev) == 'f.f.f.f':        # no physical address: Kodi can never connect. Re-read the screen's EDID; Kodi retries every ~20 s
+            hdmi_redetect(); CEC['kicks'] = CEC.get('kicks', 0) + 1
+            CEC.update(state='waiting', detail='the screen has not given the Pi its CEC address yet (EDID); re-reading it (' + str(CEC['kicks']) + ')'); continue
         if n > 3 * hid:      # more errors than the hidden adapter(s) alone can explain (1 per ~20 s each = at most 3 per 45 s)
             why = kodi_cec_log() or 'Kodi cannot open the CEC adapter'
             if CEC['state'] != 'failed': log('KODI CANNOT OPEN THE CEC ADAPTER:', why, '| adapters:', ' '.join(glob.glob('/dev/cec*')) or 'NONE')
@@ -362,6 +365,25 @@ def kodi_running():  # only used for the CEC status pill
     if sh(['systemctl', 'is-active', 'flipos-kodi']) in ('active', 'activating', 'deactivating'): return True
     p = sh(['pgrep', '-x', 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin']).split()
     return bool(p) and p[0].isdigit()
+
+def cec_phys(dev):  # the adapter's CEC physical address: '1.0.0.0' = fine, 'f.f.f.f' = the kernel has not got one (screen's EDID not read) -> CEC cannot work at all
+    m = re.search(r'Physical Address\s*:\s*(\S+)', sh(['cec-ctl', '-d', dev], 5))
+    return m[1] if m else None
+
+def hdmi_redetect():  # ask the kernel to read the screen's EDID again (the CEC physical address is taken from it)
+    for p in glob.glob('/sys/class/drm/card*-HDMI-A-*/status'):
+        if rd(p) == 'connected':
+            try: open(p, 'w').write('detect')
+            except OSError: pass
+            rd(os.path.dirname(p) + '/modes')
+
+def cec_wait_phys(timeout=24):  # before Kodi starts: make sure the adapter has a physical address, re-detecting every ~3 s. True = valid
+    t0 = time.time(); d = cec_dev()
+    while d and time.time() - t0 < timeout:
+        ph = cec_phys(d)
+        if ph is None or ph != 'f.f.f.f': return True      # no cec-ctl installed (None) = cannot tell, carry on
+        hdmi_redetect(); time.sleep(3)
+    return not d or cec_phys(d) != 'f.f.f.f'
 
 def cec_free(): sh(['pkill', '-x', 'cec-client'])       # a leftover cec-client would keep Kodi from opening the adapter
 
@@ -498,7 +520,10 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     time.sleep(HDMI_SETTLE)                                                          # let the display settle
     if not want: return True
     if want == 'lightdm': sh(['plymouth', 'quit'])                                   # at boot a still-running splash screen can hold the display: let go of it
-    if want == 'flipos-kodi': cec_free(); tv_wake()                                  # wake the TV + select this input BEFORE Kodi starts; from then on only Kodi talks CEC
+    if want == 'flipos-kodi':                                                        # wake the TV + select this input BEFORE Kodi starts; from then on only Kodi talks CEC
+        cec_free()
+        if cec_wait_phys(): tv_wake()
+        else: log('cec: the adapter has no physical address (f.f.f.f): the screen\'s EDID is not readable, so CEC cannot work - see: sudo flipos-cec test')
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
         sh(['systemctl', 'start', want], 40)

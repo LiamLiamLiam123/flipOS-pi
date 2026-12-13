@@ -6,9 +6,30 @@ if [ "$1" = test ]; then   # sudo flipos-cec test : stops Kodi/desktop (HDMI mod
   echo off > $M; for i in $(seq 1 40); do systemctl is-active --quiet flipos-kodi || systemctl is-active --quiet lightdm || break; sleep 1.5; done
   /usr/local/bin/flipos-cec-perm release; sleep 1
   for c in /dev/cec[0-9]*; do echo "=== $c ($(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##'))"; cec-ctl -d "$c" 2>&1 | grep -iE "physical|logical addr|vendor|state" | head -5; done
-  for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; for e in $d/edid; do [ -s "$e" ] && { echo "  EDID size $(wc -c < $e) bytes"; command -v edid-decode >/dev/null && edid-decode "$e" 2>/dev/null | grep -iE "manufacturer|model|CEC|physical|source physical" | head -6; }; done; done
+  edidinfo() { python3 - "$1" <<'PYX'
+import sys
+try: e=open(sys.argv[1],'rb').read()
+except OSError as x: print('  EDID: cannot read (%s)' % x); sys.exit()
+print('  EDID: %d bytes' % len(e))
+for off in range(128,len(e),128):
+    b=e[off:off+128]
+    if b[0]==2 and b[2]>4:
+        i=4
+        while i<b[2]:
+            tag,ln=b[i]>>5,b[i]&31
+            if tag==3 and b[i+1:i+4]==bytes([3,12,0]) and ln>=5:
+                a,c=b[i+4],b[i+5]; print('  HDMI vendor block: the screen says the Pi is on its input with CEC address %d.%d.%d.%d' % (a>>4,a&15,c>>4,c&15)); sys.exit()
+            i+=ln+1
+print('  NO HDMI vendor block in this EDID -> no CEC address can be derived from it (monitor / DVI-style EDID / bad EDID)' if len(e)>=128 else '  EDID empty or too short')
+PYX
+  }
+  for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; [ "$(cat $d/status)" = connected ] && edidinfo $d/edid; done
+  echo "--- asking the kernel to read the screen's EDID again, then checking the CEC address"
+  for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo detect > $d/status 2>/dev/null; cat $d/modes >/dev/null 2>&1; edidinfo $d/edid; }; done; sleep 2
+  for c in /dev/cec[0-9]*; do echo "$c after re-detect: $(cec-ctl -d $c 2>&1 | grep -i 'Physical Address')"; done
   D=$(for c in /dev/cec[0-9]*; do p=$(readlink -f /sys/class/cec/$(basename $c)/device); n=$(basename $c); case "$p" in *706400*) q=HDMI-A-2;; *701400*) q=HDMI-A-1;; *) [ $n = cec0 ] && q=HDMI-A-1 || q=HDMI-A-2;; esac; grep -qx connected /sys/class/drm/card*-$q/status 2>/dev/null && echo $c; done | head -1)
-  if [ -n "$D" ]; then echo "=== asking the TV over $D (this is what Kodi needs; takes ~15 s)"; printf 'scan\nq\n' | timeout 40 cec-client -d 1 -t p -o FlipOS "$D" 2>&1 | grep -vE "^$|waiting for input" | head -40
+  if [ -n "$D" ] && cec-ctl -d "$D" 2>&1 | grep -q "Physical Address *: f.f.f.f"; then echo "=== NOT asking the TV: $D still has no CEC physical address (f.f.f.f), so CEC transmit is refused by the kernel (errno 64)"
+  elif [ -n "$D" ]; then echo "=== asking the TV over $D (this is what Kodi needs; takes ~15 s)"; printf 'scan\nq\n' | timeout 40 cec-client -d 1 -t p -o FlipOS "$D" 2>&1 | grep -vE "^$|waiting for input" | head -40
   else echo "no HDMI port reports 'connected'"; fi
   echo "(a TV that answers shows 'device #0: TV' with its vendor + 'power status'. Physical Address f.f.f.f above = the Pi could not read a CEC address from that screen's EDID = CEC cannot work on that port/screen)"
   echo "$OLD" > $M; echo "HDMI mode restored to: $OLD"; exit 0
