@@ -74,5 +74,12 @@ if [ -z "$KP" ] && command -v cec-client >/dev/null; then
   echo "## live test as user flip (Kodi stopped): can libcec see the adapter and the TV?"
   runuser -u flip -- cec-client -l 2>&1 | head -12
   D=$(ls /dev/cec[0-9]* 2>/dev/null | head -1)
-  [ -n "$D" ] && { echo "--- scan via $D"; echo 'scan' | runuser -u flip -- timeout 25 cec-client -s -d 1 "$D" 2>&1 | head -25; }
+  if [ -n "$D" ]; then
+    echo "--- scan via $D"
+    OUT=$(echo 'scan' | runuser -u flip -- timeout 25 cec-client -s -d 1 "$D" 2>&1 | grep -v 'ioctl CEC_TRANSMIT failed' | head -30)
+    echo "$OUT"
+    N=$(echo "$OUT" | grep -c '^device #')
+    if [ "${N:-0}" -le 1 ]; then echo ">>> only the Pi itself answered (CECTester / Pulse Eight): no TV on the CEC bus - turn the TV on, pick the Pi's input, and turn CEC on in the TV menu (Anynet+ / Simplink / Bravia Sync)"
+    else echo ">>> $N CEC devices answered: the TV is on the bus"; fi
+  fi
 fi
