@@ -5,7 +5,7 @@ set -euo pipefail
 [ "$EUID" -eq 0 ] || { echo "Run with sudo"; exit 1; }
 SRC="$(cd "$(dirname "$0")" && pwd)"
 
-apt-get update
+apt-get update || echo "WARNING: apt-get update failed (a broken PackageKit post-invoke hook prints an E: line like 'Sub-process returned an error code') - carrying on with the package lists the Pi already has"
 # required packages (install aborts here if any is missing, so you never end up without Kodi)
 apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl rtl-sdr alsa-utils ffmpeg gnupg \
   kodi cage xwayland cec-utils \
