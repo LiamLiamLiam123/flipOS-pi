@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 # FlipOS CEC check: does the Pi see the TV, and did Kodi really connect?   Run:  sudo flipos-cec      (paste the output into the chat)
 [ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
-if [ "$1" = test ]; then   # sudo flipos-cec test : stops Kodi/desktop (HDMI mode off), asks the TV over CEC, then puts everything back
-  M=/etc/flipos/hdmi.mode; OLD=$(cat $M 2>/dev/null || echo desktop); echo "HDMI mode was: $OLD -> switching to off for the test (a few seconds)..."
-  echo off > $M; for i in $(seq 1 40); do systemctl is-active --quiet flipos-kodi || systemctl is-active --quiet lightdm || break; sleep 1.5; done
-  /usr/local/bin/flipos-cec-perm release; sleep 1
-  for c in /dev/cec[0-9]*; do echo "=== $c ($(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##'))"; cec-ctl -d "$c" 2>&1 | grep -iE "physical|logical addr|vendor|state" | head -5; done
-  edidinfo() { python3 - "$1" <<'PYX'
+edidinfo() { python3 - "$1" <<'PYX'
 import sys
 try: e=open(sys.argv[1],'rb').read()
 except OSError as x: print('  EDID: cannot read (%s)' % x); sys.exit()
@@ -22,7 +17,12 @@ for off in range(128,len(e),128):
             i+=ln+1
 print('  NO HDMI vendor block in this EDID -> no CEC address can be derived from it (monitor / DVI-style EDID / bad EDID)' if len(e)>=128 else '  EDID empty or too short')
 PYX
-  }
+}
+if [ "$1" = test ]; then   # sudo flipos-cec test : stops Kodi/desktop (HDMI mode off), asks the TV over CEC, then puts everything back
+  M=/etc/flipos/hdmi.mode; OLD=$(cat $M 2>/dev/null || echo desktop); echo "HDMI mode was: $OLD -> switching to off for the test (a few seconds)..."
+  echo off > $M; for i in $(seq 1 40); do systemctl is-active --quiet flipos-kodi || systemctl is-active --quiet lightdm || break; sleep 1.5; done
+  /usr/local/bin/flipos-cec-perm release; sleep 1
+  for c in /dev/cec[0-9]*; do echo "=== $c ($(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##'))"; cec-ctl -d "$c" 2>&1 | grep -iE "physical|logical addr|vendor|state" | head -5; done
   for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; [ "$(cat $d/status)" = connected ] && edidinfo $d/edid; done
   echo "--- asking the kernel to read the screen's EDID again, then checking the CEC address"
   for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo detect > $d/status 2>/dev/null; cat $d/modes >/dev/null 2>&1; edidinfo $d/edid; }; done; sleep 2
@@ -38,6 +38,10 @@ echo "## adapters (Pi 5: /dev/cec0 = HDMI0 / HDMI-A-1, /dev/cec1 = HDMI1 / HDMI-
 for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; done
 for c in /sys/class/cec/cec*; do [ -e "$c" ] && echo "$(basename $c) belongs to: $(readlink -f $c/device | sed 's#.*/##')   (107c701400 = HDMI-A-1, 107c706400 = HDMI-A-2)"; done
 echo "flipos-cec-perm decisions (run before each Kodi start): $(journalctl -t flipos-cec-perm -n 4 --no-pager 2>/dev/null | grep -v -- '-- ' | sed 's/.*flipos-cec-perm\[[0-9]*\]: //' | tr '\n' ';')"
+echo "## per adapter: port, owner/mode, and what is mounted over it (mounted = hidden with /dev/null, or a /dev/cec0 alias for libcec 7 and older)"
+for c in /dev/cec[0-9]*; do [ -e "$c" ] && echo "$c $(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##')  $(stat -c '%U:%G %a' "$c" 2>/dev/null)  $(awk -v p="$c" '$5==p{printf "mounted=%s", $4}' /proc/self/mountinfo)"; done
+echo "## EDID CEC address per port (none = that screen gives the Pi no CEC address, so CEC cannot work on that port)"
+for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status 2>/dev/null)" = connected ] && { echo "$(basename $d):"; edidinfo "$d/edid"; }; done
 echo "## who may open them: flip -> $(id flip 2>&1)"
 echo "## libcec (Kodi loads this): $(dpkg -l 'libcec*' 2>/dev/null | awk '/^ii/{print $2" "$3}' | tr '\n' ' ')"; ldconfig -p | grep -i libcec | head -3
 echo "## config.txt CEC lines: $(grep -iE 'cec' /boot/firmware/config.txt /boot/config.txt 2>/dev/null | tr '\n' ' ')"

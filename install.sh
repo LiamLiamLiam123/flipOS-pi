@@ -136,45 +136,80 @@ exit 0
 U
 chmod +x /usr/local/bin/flipos-kodi-stop
 
-# CEC (restored from the 2026-12-06 version that worked): Kodi handles the TV remote itself, but it uses the first CEC adapter it can open.
-# On the Pi 5 that is /dev/cec0 (HDMI-A-1) even when the TV is on HDMI-A-2 (/dev/cec1) - Kodi then finds no TV and says nothing.
-# flipos-cec-perm runs before every Kodi start and leaves only the adapter of a connected HDMI port available to Kodi.
-rm -f /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode /etc/udev/rules.d/99-flipos-cec.rules
+# CEC: Kodi handles the TV remote itself, but it talks CEC through one adapter and libcec 7 and older always open /dev/cec0 - even when the
+# TV is on HDMI-A-2 (/dev/cec1). Kodi then holds an adapter with no TV on it: it logs "failed to initialise libCEC" every ~20 s and the
+# remote does nothing. flipos-cec-perm runs before every Kodi start and leaves exactly one usable adapter: the one whose port has a
+# screen that gives the Pi a CEC address. A udev rule keeps the nodes openable for Kodi (group video, 0660) when the kernel recreates them.
+rm -f /run/flipos-cec-bridge /etc/modules-load.d/flipos-uinput.conf /etc/flipos/cec.mode
+echo 'SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", GROUP="video", MODE="0660"' > /etc/udev/rules.d/99-flipos-cec.rules
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=cec --action=change 2>/dev/null || true
 cat > /usr/local/bin/flipos-cec-perm <<'U'
 #!/bin/sh
-# Pi 5: one CEC adapter per HDMI port. Kodi starts a CEC connection for EVERY adapter it sees; the one on the port without a TV can never
-# connect and shows "failed to initialise" every time. So before Kodi starts, the adapter of a port with no screen is hidden from Kodi
-# (/dev/null mounted over it, or root-only as a fallback); "flipos-cec-perm release" (after Kodi stops) puts everything back.
-# Which adapter belongs to which port is read from sysfs. If no port reports "connected", nothing is hidden.
+# Pi 5: one CEC adapter per HDMI port (/dev/cec0 = HDMI-A-1, /dev/cec1 = HDMI-A-2). Kodi talks CEC through libcec, and libcec 7 and older
+# always open /dev/cec0, even when the TV is on HDMI-A-2; libcec 8 can pick one by path, but only if the other one is not offered to it.
+# Either way Kodi must get the adapter of the port that really has a CEC screen, or CEC never initialises ("failed to initialise libCEC").
+# So before every Kodi start this script:
+#   - hides the adapter of a port with no screen, and of a port whose screen gives the Pi no CEC address (that adapter stays f.f.f.f and
+#     can never connect) - root-only, and /dev/null mounted over it;
+#   - gives the usable adapter 0660 group video (Kodi runs as 'flip', group video);
+#   - for libcec 7 and older, bind-mounts the usable adapter onto /dev/cec0, the only path they open.
+# "flipos-cec-perm release" (after Kodi stops) unmounts the binds and restores 0660 on every node. Nothing is hidden or remapped when that
+# would leave Kodi without a usable adapter.
 SYS=${FLIPOS_SYS:-/sys}; DEVS=${FLIPOS_DEV:-/dev}; HID=${FLIPOS_HIDDEN:-/run/flipos-cec-hidden}
+MI=${FLIPOS_MOUNTINFO:-/proc/self/mountinfo}
 port_of() {
   p=$(readlink -f "$SYS/class/cec/$1/device" 2>/dev/null)
   case "$p" in *701400*|*hdmi0*|*hdmi@0*) echo HDMI-A-1;; *706400*|*hdmi1*) echo HDMI-A-2;; *) case "$1" in cec0) echo HDMI-A-1;; *) echo HDMI-A-2;; esac;; esac
 }
-mounted() { awk -v p="$1" '$5==p{f=1} END{exit !f}' /proc/self/mountinfo 2>/dev/null; }
-unhide() { n=0; while mounted "$1" && [ $n -lt 5 ]; do umount "$1" 2>/dev/null || break; n=$((n+1)); done; chgrp video "$1"; chmod 660 "$1"; }
-if [ "$1" = release ]; then for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] && unhide "$d"; done; echo 0 > "$HID"; exit 0; fi
-conn=0
+connected() { grep -qx connected "$SYS"/class/drm/card*-"$1"/status 2>/dev/null; }
+phys() { cec-ctl -d "$1" 2>/dev/null | sed -n 's/.*Physical Address *: *\([0-9a-fA-F.]*\).*/\1/p' | head -1; }   # f.f.f.f = no CEC screen on that port
+mounted() { awk -v p="$1" '$5==p{f=1} END{exit !f}' "$MI" 2>/dev/null; }
+to_kodi() {  # unmount whatever is over $1 (a /dev/null hide or a cec0 alias) and let Kodi open it: group video, 0660
+  n=0; while mounted "$1" && [ $n -lt 3 ]; do umount "$1" 2>/dev/null || sleep 1; n=$((n+1)); done
+  mounted "$1" && logger -t flipos-cec-perm "$1 is still mounted after 3 tries - a process has it open, so CEC may not work" 2>/dev/null
+  chgrp video "$1" 2>/dev/null; chmod 660 "$1" 2>/dev/null
+}
+libcec_major() {  # 8 and newer can use any adapter path; 7 and older always open /dev/cec0
+  v=${FLIPOS_LIBCEC_MAJOR:-$(cec-client -l 2>/dev/null | sed -n 's/.*libCEC version: *\([0-9]*\).*/\1/p' | head -1)}
+  case "$v" in ''|*[!0-9]*) v=7;; esac; echo "$v"
+}
+if [ "$1" = release ]; then for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] && to_kodi "$d"; done; echo 0 > "$HID"; exit 0; fi
+good=""; screens=0
+add() { good="${good:+$good }$1"; }
 for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
-  unhide "$d"
-  grep -qx connected "$SYS"/class/drm/card*-"$(port_of "${d##*/}")"/status 2>/dev/null && conn=1
+  to_kodi "$d"                                   # undo what an earlier Kodi run left behind, then decide again
+  connected "$(port_of "${d##*/}")" || continue  # a port with no screen can never give Kodi a TV
+  screens=1; p=$(phys "$d")
+  if [ -z "$p" ] || [ "$p" != f.f.f.f ]; then add "$d"; fi    # empty = cec-ctl cannot tell: give it the benefit of the doubt
 done
+if [ -z "$good" ] && [ "$screens" = 1 ]; then    # no adapter has a CEC address yet (TV still waking, no CEC block in the EDID):
+  for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue     # offer the port that has a screen, so Kodi sits on the right port
+    connected "$(port_of "${d##*/}")" && add "$d"
+  done
+fi
+is_good() { case " $good " in *" $1 "*) return 0;; esac; return 1; }
 hidden=0
 for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
-  n=${d##*/}; c=$(port_of "$n")
-  if [ "$conn" = 0 ] || grep -qx connected "$SYS"/class/drm/card*-"$c"/status 2>/dev/null; then st="available to Kodi"
+  n=${d##*/}
+  if [ -z "$good" ] || is_good "$d"; then st="available to Kodi"
   else
     chmod 600 "$d"; st="hidden: root-only"
     [ -z "$FLIPOS_NOMOUNT" ] && mount --bind /dev/null "$d" 2>/dev/null && st="hidden: /dev/null over it"
     hidden=$((hidden+1))
   fi
-  logger -t flipos-cec-perm "$n = $c: $st" 2>/dev/null
+  logger -t flipos-cec-perm "$n = $(port_of "$n"): $st" 2>/dev/null
 done
+C0="$DEVS/cec0"; g=${good%% *}
+if [ -n "$g" ] && [ -e "$C0" ] && [ "$g" != "$C0" ] && ! is_good "$C0" && [ "$(libcec_major)" -lt 8 ]; then
+  if [ -z "$FLIPOS_NOMOUNT" ] && mount --bind "$g" "$C0" 2>/dev/null; then logger -t flipos-cec-perm "$C0 -> $g (libcec 7 and older open /dev/cec0 only)" 2>/dev/null
+  else to_kodi "$C0"; logger -t flipos-cec-perm "could not point $C0 at $g - left open instead" 2>/dev/null; fi
+fi
 echo $hidden > "$HID"
 exit 0
 U
 chmod +x /usr/local/bin/flipos-cec-perm
-/usr/local/bin/flipos-cec-perm
+/usr/local/bin/flipos-cec-perm release      # clean state now; Kodi's own start does the mapping
 grep -qE '^\s*hdmi_ignore_cec' "${CT:-/boot/firmware/config.txt}" 2>/dev/null && echo "WARNING: config.txt has hdmi_ignore_cec*, which turns HDMI-CEC off - remove that line for the TV remote to work in Kodi"
 
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
