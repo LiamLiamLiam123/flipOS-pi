@@ -36,16 +36,30 @@ if [ "$1" = test ]; then   # sudo flipos-cec test : stops Kodi/desktop (HDMI mod
 fi
 echo "## adapters (Pi 5: /dev/cec0 = HDMI0 / HDMI-A-1, /dev/cec1 = HDMI1 / HDMI-A-2)"; ls -l /dev/cec* 2>&1
 for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; done
+echo "## boot options that can stop CEC on a Pi 5: a 'D' in video= (forced output) makes the kernel skip the CEC setup, so the adapter stays f.f.f.f"
+echo "video=: $(grep -o 'video=[^ ]*' /proc/cmdline 2>/dev/null | tr '\n' ' ')  vc4.force_hotplug: $(grep -o 'vc4.force_hotplug=[^ ]*' /proc/cmdline 2>/dev/null | tr '\n' ' ')"
+grep -qE 'video=[^ ]*D(,| |$)' /proc/cmdline 2>/dev/null && echo ">>> a video= option has the D flag: on some Pi 5 kernels this stops the CEC setup - if CEC fails, remove it with sudo flipos-hdmi-size auto, then sudo reboot"
 for c in /sys/class/cec/cec*; do [ -e "$c" ] && echo "$(basename $c) belongs to: $(readlink -f $c/device | sed 's#.*/##')   (107c701400 = HDMI-A-1, 107c706400 = HDMI-A-2)"; done
 echo "flipos-cec-perm decisions (run before each Kodi start): $(journalctl -t flipos-cec-perm -n 4 --no-pager 2>/dev/null | grep -v -- '-- ' | sed 's/.*flipos-cec-perm\[[0-9]*\]: //' | tr '\n' ';')"
 echo "## per adapter: port, owner/mode, and what is mounted over it (mounted = hidden with /dev/null, or a /dev/cec0 alias for libcec 7 and older)"
-for c in /dev/cec[0-9]*; do [ -e "$c" ] && echo "$c $(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##')  $(stat -c '%U:%G %a' "$c" 2>/dev/null)  $(awk -v p="$c" '$5==p{printf "mounted=%s", $4}' /proc/self/mountinfo)"; done
+for c in /dev/cec[0-9]*; do [ -e "$c" ] || continue
+  m=$(awk -v p="$c" '$5==p{printf "mounted=%s ", $4}' /proc/self/mountinfo)
+  printf '%s %s  %s  %s%s\n' "$c" "$(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##')" "$(stat -c '%U:%G %a' "$c" 2>/dev/null)" "$m" "${m:+<- what an open gets}"
+done
 echo "## EDID CEC address per port (none = that screen gives the Pi no CEC address, so CEC cannot work on that port)"
 for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status 2>/dev/null)" = connected ] && { echo "$(basename $d):"; edidinfo "$d/edid"; }; done
+for d in /sys/class/drm/card*-HDMI-A-*; do
+  [ "$(cat $d/status 2>/dev/null)" = connected ] || continue
+  n=$(wc -c < "$d/edid" 2>/dev/null | tr -d ' '); [ "${n:-0}" -ge 128 ] 2>/dev/null || echo ">>> $(basename $d) is connected but the kernel read no usable EDID (${n:-0} bytes): turn the TV on and pick the Pi's HDMI input. With no EDID the Pi has no CEC address (f.f.f.f) and CEC cannot work; if the TV is on, try another cable or HDMI port"
+done
 echo "## who may open them: flip -> $(id flip 2>&1)"
 echo "## libcec (Kodi loads this): $(dpkg -l 'libcec*' 2>/dev/null | awk '/^ii/{print $2" "$3}' | tr '\n' ' ')"; ldconfig -p | grep -i libcec | head -3
 echo "## config.txt CEC lines: $(grep -iE 'cec' /boot/firmware/config.txt /boot/config.txt 2>/dev/null | tr '\n' ' ')"
-for c in /dev/cec[0-9]*; do [ -e "$c" ] && { echo "--- cec-ctl $c"; cec-ctl -d "$c" 2>&1 | grep -iE "physical|logical addr|state|driver name|error" | head -6; }; done
+for c in /dev/cec[0-9]*; do [ -e "$c" ] || continue
+  out=$(cec-ctl -d "$c" 2>&1)
+  echo "--- cec-ctl $c"; echo "$out" | grep -iE "physical|logical addr|state|driver name|error" | head -6
+  echo "$out" | grep -q 'Physical Address *: f.f.f.f' && echo ">>> $c has no CEC physical address (f.f.f.f): the kernel did not get one (CEC setup did not run, or the screen's EDID gave none), so CEC cannot work there (see the EDID and boot-option lines above)"
+done
 echo "## Kodi"; KP=$(pgrep -x 'kodi-gbm|kodi-wayland|kodi-x11|kodi.bin' | head -1)
 if [ -n "$KP" ]; then
   echo "Kodi is running (pid $KP). It has these CEC adapters open: $(ls -l /proc/$KP/fd 2>/dev/null | grep -o '/dev/cec[0-9]*' | sort -u | tr '\n' ' ')"

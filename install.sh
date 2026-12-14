@@ -165,10 +165,11 @@ port_of() {
 connected() { grep -qx connected "$SYS"/class/drm/card*-"$1"/status 2>/dev/null; }
 phys() { cec-ctl -d "$1" 2>/dev/null | sed -n 's/.*Physical Address *: *\([0-9a-fA-F.]*\).*/\1/p' | head -1; }   # f.f.f.f = no CEC screen on that port
 mounted() { awk -v p="$1" '$5==p{f=1} END{exit !f}' "$MI" 2>/dev/null; }
-to_kodi() {  # unmount whatever is over $1 (a /dev/null hide or a cec0 alias) and let Kodi open it: group video, 0660
+to_kodi() {  # take every bind off $1 (a /dev/null hide or a cec0 alias) and let Kodi open it: group video, 0660
   n=0; while mounted "$1" && [ $n -lt 3 ]; do umount "$1" 2>/dev/null || sleep 1; n=$((n+1)); done
-  mounted "$1" && logger -t flipos-cec-perm "$1 is still mounted after 3 tries - a process has it open, so CEC may not work" 2>/dev/null
-  chgrp video "$1" 2>/dev/null; chmod 660 "$1" 2>/dev/null
+  n=0; while mounted "$1" && [ $n -lt 4 ]; do umount -l "$1" 2>/dev/null || break; n=$((n+1)); done   # a program still holds it open: detach it anyway, one mount per try
+  if mounted "$1"; then logger -t flipos-cec-perm "$1 is still mounted (a program holds it open)" 2>/dev/null
+  else chgrp video "$1" 2>/dev/null; chmod 660 "$1" 2>/dev/null; fi   # only the real node: chmod through a /dev/null bind would change /dev/null itself
 }
 libcec_major() {  # 8 and newer can use any adapter path; 7 and older always open /dev/cec0
   v=${FLIPOS_LIBCEC_MAJOR:-$(cec-client -l 2>/dev/null | sed -n 's/.*libCEC version: *\([0-9]*\).*/\1/p' | head -1)}
@@ -189,10 +190,14 @@ if [ -z "$good" ] && [ "$screens" = 1 ]; then    # no adapter has a CEC address 
   done
 fi
 is_good() { case " $good " in *" $1 "*) return 0;; esac; return 1; }
+C0="$DEVS/cec0"; g=${good%% *}
+alias=0   # libcec 7 and older open /dev/cec0 only: point that path at the good adapter instead of hiding it (a hide plus a bind on top = two mounts, and the hide can be busy)
+[ -n "$g" ] && [ -e "$C0" ] && [ "$g" != "$C0" ] && ! is_good "$C0" && [ "$(libcec_major)" -lt 8 ] && alias=1
 hidden=0
 for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
   n=${d##*/}
   if [ -z "$good" ] || is_good "$d"; then st="available to Kodi"
+  elif [ "$alias" = 1 ] && [ "$d" = "$C0" ]; then st="replaced by $g (libcec 7 and older open $C0 only)"
   else
     chmod 600 "$d"; st="hidden: root-only"
     [ -z "$FLIPOS_NOMOUNT" ] && mount --bind /dev/null "$d" 2>/dev/null && st="hidden: /dev/null over it"
@@ -200,10 +205,13 @@ for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
   fi
   logger -t flipos-cec-perm "$n = $(port_of "$n"): $st" 2>/dev/null
 done
-C0="$DEVS/cec0"; g=${good%% *}
-if [ -n "$g" ] && [ -e "$C0" ] && [ "$g" != "$C0" ] && ! is_good "$C0" && [ "$(libcec_major)" -lt 8 ]; then
+if [ "$alias" = 1 ]; then   # after to_kodi this path is the bare cec0 node again; the bind makes every open of it go to $g
+  to_kodi "$C0"
   if [ -z "$FLIPOS_NOMOUNT" ] && mount --bind "$g" "$C0" 2>/dev/null; then logger -t flipos-cec-perm "$C0 -> $g (libcec 7 and older open /dev/cec0 only)" 2>/dev/null
-  else to_kodi "$C0"; logger -t flipos-cec-perm "could not point $C0 at $g - left open instead" 2>/dev/null; fi
+  else
+    chmod 600 "$C0"; [ -z "$FLIPOS_NOMOUNT" ] && mount --bind /dev/null "$C0" 2>/dev/null; hidden=$((hidden+1))
+    logger -t flipos-cec-perm "could not point $C0 at $g - hid it instead" 2>/dev/null
+  fi
 fi
 echo $hidden > "$HID"
 exit 0
@@ -211,6 +219,7 @@ U
 chmod +x /usr/local/bin/flipos-cec-perm
 /usr/local/bin/flipos-cec-perm release      # clean state now; Kodi's own start does the mapping
 grep -qE '^\s*hdmi_ignore_cec' "${CT:-/boot/firmware/config.txt}" 2>/dev/null && echo "WARNING: config.txt has hdmi_ignore_cec*, which turns HDMI-CEC off - remove that line for the TV remote to work in Kodi"
+grep -qE 'video=[^ ]*D(,| |$)' "$CL" 2>/dev/null && echo "WARNING: cmdline.txt has a 'D' in a video= option. On some Pi 5 kernels that stops the CEC setup (the adapter stays f.f.f.f) - remove the D if CEC fails: sudo flipos-hdmi-size auto, then sudo reboot"
 
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
 [Unit]
