@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flipd - FlipOS control daemon for Raspberry Pi 5 (stdlib only). Serves ui/ + a small JSON API."""
 import glob, json, math, os, queue, re, shutil, socket, struct, subprocess, threading, time, urllib.request
-VERSION = '2026-12-14d'
+VERSION = '2026-12-14e'
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -325,11 +325,6 @@ def edid_cec_addr(port):  # the CEC physical address this port's screen gives th
                 i += ln + 1
     return ''
 
-def cmdline_cec_blocker():  # known Pi 5 kernel bug: a 'D' in a video= boot option (forced output) makes the driver skip the CEC setup, so the adapter stays f.f.f.f
-    c = rd('/proc/cmdline')
-    if re.search(r'video=[^ ]*D(?:,|\s|$)', c): return 'a "D" in a video= boot option can stop the kernel CEC setup (remove it: sudo flipos-hdmi-size auto, then sudo reboot)'
-    return ''
-
 def cec_dev():  # the CEC adapter of the HDMI port that has a TV/monitor connected (prefer the port whose screen gave the Pi a CEC address)
     c = hdmi_candidates()
     for dev, port in c:
@@ -389,9 +384,7 @@ def cec_guard(gen):  # watches Kodi's CEC connection. It judges the screens' EDI
                 hdmi_redetect(); CEC['kicks'] = CEC.get('kicks', 0) + 1
                 CEC.update(state='waiting', detail='no screen has given the Pi a CEC address yet; re-reading the EDID (' + str(CEC['kicks']) + ')'); continue
             what = 'no CEC address in its EDID (no HDMI vendor block)' if max([edid_size(p) for p in ports] or [0]) >= 128 else 'EDID not readable (0 bytes) - cable, HDMI switch, or the screen is off'
-            b = cmdline_cec_blocker()
-            if b: what += '; also ' + b
-            if CEC['state'] != 'failed': log('cec: no CEC address on', ' '.join(ports), '- Kodi cannot connect there', b or '')
+            if CEC['state'] != 'failed': log('cec: no CEC address on', ' '.join(ports), '- Kodi cannot connect there')
             CEC.update(state='failed', detail='the screen on ' + ' '.join(ports) + ' gives the Pi ' + what + ', so CEC cannot initialise: turn CEC on in the TV, try the other HDMI port - run: sudo flipos-cec test')
         elif n > 3 * hid:      # more errors than the hidden adapter(s) alone can explain (1 per ~20 s each = at most 3 per 45 s)
             why = kodi_cec_log() or 'Kodi cannot open the CEC adapter'
@@ -576,7 +569,7 @@ def _hdmi_apply(force=False):  # returns True when HDMI shows what it should (or
     if want == 'flipos-kodi':                                                        # wake the TV + select this input BEFORE Kodi starts; from then on only Kodi talks CEC
         cec_free()
         if cec_wait_phys(): tv_wake()
-        else: log('cec: the adapter has no physical address (f.f.f.f):', cmdline_cec_blocker() or 'the screen gives the Pi no CEC address - see: sudo flipos-cec test')
+        else: log('cec: the adapter has no physical address (f.f.f.f): the screen gives the Pi no CEC address, so CEC cannot work there - see: sudo flipos-cec test')
     for attempt in range(2):                                                         # 3. start the one you picked, and check it came up
         sh(['systemctl', 'reset-failed', want])
         sh(['systemctl', 'start', want], 40)
