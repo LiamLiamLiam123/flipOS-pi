@@ -5,8 +5,9 @@ set -euo pipefail
 [ "$EUID" -eq 0 ] || { echo "Run with sudo"; exit 1; }
 SRC="$(cd "$(dirname "$0")" && pwd)"
 
-apt-get update || echo "WARNING: apt-get update failed (a broken PackageKit post-invoke hook prints an E: line like 'Sub-process returned an error code') - carrying on with the package lists the Pi already has"
+apt_refresh() { apt-get update || echo "WARNING: apt-get update failed - using the lists already on the Pi"; }   # a broken PackageKit post-invoke hook makes apt-get update fail after a good refresh; that must not stop the install
 # required packages (install aborts here if any is missing, so you never end up without Kodi)
+apt_refresh
 apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl rtl-sdr alsa-utils ffmpeg gnupg \
   kodi cage xwayland cec-utils \
   python3-spidev python3-evdev python3-pil python3-numpy python3-gpiozero python3-lgpio fonts-dejavu-core
@@ -28,7 +29,7 @@ if [ "${PLEX:-1}" = 1 ]; then
     install -d -m 755 /etc/apt/keyrings &&
     curl -fsSL https://downloads.plex.tv/plex-keys/PlexSign.v2.key | gpg --yes --dearmor -o /etc/apt/keyrings/plexmediaserver.v2.gpg &&
     echo "deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main" | tee /etc/apt/sources.list.d/plex.list &&
-    apt-get update &&
+    apt_refresh &&
     apt-get install -y plexmediaserver &&
     { systemctl disable --now plexmediaserver 2>/dev/null || systemctl disable plexmediaserver; }
   } || echo "WARNING: Plex install failed - re-run later, or skip it with PLEX=0"
