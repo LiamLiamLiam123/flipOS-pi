@@ -72,7 +72,7 @@ Check it worked: `ls /dev/fb*` lists `fb0` (HDMI) and `fb1`, and `cat /sys/class
 ```
 git clone https://github.com/LiamLiamLiam123/flipOS-pi.git      # or copy and unzip the release zip
 cd flipOS-pi
-sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex
+sudo ./install.sh              # PLEX=0 sudo ./install.sh  to skip Plex; if it says 'command not found': sudo bash install.sh
 ```
 This installs the required packages (network tools, nmap, SDR tools, Kodi, cage, Xwayland, CEC tools, Python libraries), adds Plex,
 creates the `flip` helper account (runs Kodi; the desktop runs as your own login), writes `/etc/flipos/*`, tells the desktop to ignore the small screen's touch,
@@ -97,7 +97,7 @@ sudo reboot
 ### Updating
 ```
 cd ~/flipOS-pi && git pull
-sudo ./install.sh
+sudo ./install.sh               # if it says 'command not found': sudo bash install.sh
 sudo bash flipos-diag.sh | head -5     # first lines show the installed version; it must match the newest one
 ```
 
