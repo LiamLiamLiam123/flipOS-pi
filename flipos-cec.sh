@@ -76,10 +76,14 @@ if [ -z "$KP" ] && command -v cec-client >/dev/null; then
   D=$(ls /dev/cec[0-9]* 2>/dev/null | head -1)
   if [ -n "$D" ]; then
     echo "--- scan via $D"
-    OUT=$(echo 'scan' | runuser -u flip -- timeout 25 cec-client -s -d 1 "$D" 2>&1 | grep -v 'ioctl CEC_TRANSMIT failed' | head -30)
-    echo "$OUT"
-    N=$(echo "$OUT" | grep -c '^device #')
-    if [ "${N:-0}" -le 1 ]; then echo ">>> only the Pi itself answered (CECTester / Pulse Eight): no TV on the CEC bus - turn the TV on, pick the Pi's input, and turn CEC on in the TV menu (Anynet+ / Simplink / Bravia Sync)"
-    else echo ">>> $N CEC devices answered: the TV is on the bus"; fi
+    ALL=$(echo 'scan' | runuser -u flip -- timeout 25 cec-client -s -d 1 "$D" 2>&1)
+    echo "$ALL" | grep -v 'ioctl CEC_TRANSMIT failed' | head -30
+    echo "($(echo "$ALL" | grep -c 'ioctl CEC_TRANSMIT failed') transmit errors; errno=64 means the adapter has no CEC address)"
+    found=0; echo "$ALL" | grep -q '^device #0: TV' && found=1
+    echo "$ALL" | grep '^vendor:' | grep -qv 'Pulse Eight' && found=1
+    pa=$(cec-ctl -d "$D" 2>/dev/null | sed -n 's/.*Physical Address *: *\([0-9a-fA-F.]*\).*/\1/p' | head -1)
+    if [ "$found" = 1 ]; then echo ">>> another CEC device answered: the TV/AVR is on the bus"
+    elif [ "$pa" = f.f.f.f ]; then echo ">>> nothing answered, and $D has no CEC address (f.f.f.f): the Pi cannot poll properly - the TV gives no EDID (see above), so CEC cannot work yet"
+    else echo ">>> nothing answered: the TV is off, on another input, or CEC is off in the TV menu"; fi
   fi
 fi
