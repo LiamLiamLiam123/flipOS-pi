@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # FlipOS CEC check: does the Pi see the TV, and did Kodi really connect?   Run:  sudo flipos-cec      (paste the output into the chat)
 [ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
+if [ "$1" = edid ]; then   # sudo flipos-cec edid <TV input number> | off : saved EDID with that CEC address for a screen that gives the Pi no EDID
+  shift
+  [ -x /usr/local/bin/flipos-cec-edid ] || { echo "flipos-cec-edid is not installed: re-run sudo ./install.sh"; exit 1; }
+  exec /usr/local/bin/flipos-cec-edid "$@"
+fi
 edidinfo() { python3 - "$1" <<'PYX'
 import sys
 try: e=open(sys.argv[1],'rb').read()
@@ -25,7 +30,9 @@ if [ "$1" = test ]; then   # sudo flipos-cec test : stops Kodi/desktop (HDMI mod
   for c in /dev/cec[0-9]*; do echo "=== $c ($(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##'))"; cec-ctl -d "$c" 2>&1 | grep -iE "physical|logical addr|vendor|state" | head -5; done
   for d in /sys/class/drm/card*-HDMI-A-*; do echo "$(basename $d): $(cat $d/status)"; [ "$(cat $d/status)" = connected ] && edidinfo $d/edid; done
   echo "--- asking the kernel to read the screen's EDID again, then checking the CEC address"
-  for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo detect > $d/status 2>/dev/null; cat $d/modes >/dev/null 2>&1; edidinfo $d/edid; }; done; sleep 2
+  for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status)" = connected ] && { echo detect > $d/status 2>/dev/null; cat $d/modes >/dev/null 2>&1; edidinfo $d/edid; }; done
+  [ -f /etc/flipos/cec-edid ] && [ -x /usr/local/bin/flipos-cec-edid ] && /usr/local/bin/flipos-cec-edid apply >/dev/null 2>&1   # saved EDID (sudo flipos-cec edid N): after "detect" the port must be forced on again or the kernel drops the CEC address
+  sleep 2
   for c in /dev/cec[0-9]*; do echo "$c after re-detect: $(cec-ctl -d $c 2>&1 | grep -i 'Physical Address')"; done
   D=$(for c in /dev/cec[0-9]*; do p=$(readlink -f /sys/class/cec/$(basename $c)/device); n=$(basename $c); case "$p" in *706400*) q=HDMI-A-2;; *701400*) q=HDMI-A-1;; *) [ $n = cec0 ] && q=HDMI-A-1 || q=HDMI-A-2;; esac; grep -qx connected /sys/class/drm/card*-$q/status 2>/dev/null && echo $c; done | head -1)
   if [ -n "$D" ] && cec-ctl -d "$D" 2>&1 | grep -q "Physical Address *: f.f.f.f"; then echo "=== NOT asking the TV: $D still has no CEC physical address (f.f.f.f), so CEC transmit is refused by the kernel (errno 64)"
@@ -42,6 +49,7 @@ echo "## per adapter: port, owner/mode, and what is mounted over it (mounted = h
 for c in /dev/cec[0-9]*; do [ -e "$c" ] && echo "$c $(readlink -f /sys/class/cec/$(basename $c)/device | sed 's#.*/##')  $(stat -c '%U:%G %a' "$c" 2>/dev/null)  $(awk -v p="$c" '$5==p{printf "mounted=%s", $4}' /proc/self/mountinfo)"; done
 echo "## EDID CEC address per port (none = that screen gives the Pi no CEC address, so CEC cannot work on that port)"
 for d in /sys/class/drm/card*-HDMI-A-*; do [ "$(cat $d/status 2>/dev/null)" = connected ] && { echo "$(basename $d):"; edidinfo "$d/edid"; }; done
+[ -f /etc/flipos/cec-edid ] && echo "saved EDID in use ($(tr '\n' ' ' < /etc/flipos/cec-edid)) - remove with: sudo flipos-cec edid off"
 echo "## who may open them: flip -> $(id flip 2>&1)"
 echo "## libcec (Kodi loads this): $(dpkg -l 'libcec*' 2>/dev/null | awk '/^ii/{print $2" "$3}' | tr '\n' ' ')"; ldconfig -p | grep -i libcec | head -3
 echo "## config.txt CEC lines: $(grep -iE 'cec' /boot/firmware/config.txt /boot/config.txt 2>/dev/null | tr '\n' ' ')"

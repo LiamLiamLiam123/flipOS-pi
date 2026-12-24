@@ -46,6 +46,7 @@ install -m 755 "$SRC/flipos-doctor.sh" /usr/local/bin/flipos-doctor
 install -m 755 "$SRC/flipos-lcdshow-cleanup.sh" /usr/local/bin/flipos-lcdshow-cleanup
 install -m 755 "$SRC/flipos-diag.sh" /usr/local/bin/flipos-diag
 install -m 755 "$SRC/flipos-cec.sh" /usr/local/bin/flipos-cec
+install -m 755 "$SRC/flipos-cec-edid.py" /usr/local/bin/flipos-cec-edid
 install -m 755 "$SRC/flipos-hdmi-size.sh" /usr/local/bin/flipos-hdmi-size
 if [ ! -f /etc/flipos/display.json ] || { grep -q '"driver": "st7789"' /etc/flipos/display.json && grep -q '"rst": 27' /etc/flipos/display.json && grep -q '"bl": 18' /etc/flipos/display.json; }; then
   [ -f /etc/flipos/display.json ] && cp /etc/flipos/display.json /etc/flipos/display.json.bak   # was the untouched old default
@@ -176,6 +177,7 @@ libcec_major() {  # 8 and newer can use any adapter path; 7 and older always ope
   case "$v" in ''|*[!0-9]*) v=7;; esac; echo "$v"
 }
 if [ "$1" = release ]; then for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] && to_kodi "$d"; done; echo 0 > "$HID"; exit 0; fi
+[ -x /usr/local/bin/flipos-cec-edid ] && [ -f /etc/flipos/cec-edid ] && /usr/local/bin/flipos-cec-edid apply >/dev/null 2>&1   # saved EDID for a screen that gives no EDID (sudo flipos-cec edid N): force the port on again, so the kernel keeps its CEC address
 good=""; screens=0
 add() { good="${good:+$good }$1"; }
 for d in "$DEVS"/cec[0-9]*; do [ -e "$d" ] || continue
@@ -212,6 +214,20 @@ U
 chmod +x /usr/local/bin/flipos-cec-perm
 /usr/local/bin/flipos-cec-perm release      # clean state now; Kodi's own start does the mapping
 grep -qE '^\s*hdmi_ignore_cec' "${CT:-/boot/firmware/config.txt}" 2>/dev/null && echo "WARNING: config.txt has hdmi_ignore_cec*, which turns HDMI-CEC off - remove that line for the TV remote to work in Kodi"
+
+cat > /etc/systemd/system/flipos-cec-edid.service <<'U'
+[Unit]
+Description=FlipOS saved EDID for CEC (only when /etc/flipos/cec-edid exists)
+After=local-fs.target systemd-udevd.service
+Before=flipos-daemon.service flipos-kodi.service
+ConditionPathExists=/etc/flipos/cec-edid
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/flipos-cec-edid apply --wait 20
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+U
 
 cat > /etc/systemd/system/flipos-kodi.service <<'U'
 [Unit]
@@ -258,7 +274,7 @@ U
 systemctl set-default multi-user.target
 systemctl disable lightdm 2>/dev/null || true
 systemctl daemon-reload
-systemctl enable flipos-console flipos-daemon flipos-display
+systemctl enable flipos-console flipos-daemon flipos-display flipos-cec-edid
 [ -d /run/systemd/system ] && systemctl restart flipos-console flipos-daemon flipos-display || true
 [ -d /run/systemd/system ] && systemctl is-active --quiet flipos-kodi && systemctl restart flipos-kodi || true   # Kodi picks up the touch rule on its next start   # restart so re-running the installer applies updates
 
