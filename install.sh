@@ -136,7 +136,7 @@ cat > /usr/local/bin/flipos-kodi-stop <<'U'
 # and a plain SIGTERM races with the compositor and crashes it - so end Kodi directly, then let cage exit.
 pkill -KILL -x 'kodi-standalone|kodi' 2>/dev/null                    # wrapper first, so it cannot relaunch Kodi
 pkill -KILL -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' 2>/dev/null
-for i in $(seq 1 20); do pgrep -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' >/dev/null || exit 0; sleep 0.25; done
+for i in $(seq 1 20); do pkill -0 -x 'kodi-x11|kodi-wayland|kodi-gbm|kodi.bin' || exit 0; sleep 0.25; done   # pkill -0: no output, so it still works when /dev/null rejects writes
 exit 0
 U
 chmod +x /usr/local/bin/flipos-kodi-stop
@@ -269,4 +269,4 @@ systemctl enable flipos-console flipos-daemon flipos-display
 echo; echo "FlipOS installed. Edit /etc/flipos/display.json to match your screen/buttons, then: sudo reboot"
 echo "Sound: web page > 'Pi out' picks the speakers (automatic / USB / HDMI / Bluetooth); Test button plays a tone. CEC check: sudo flipos-cec"
 echo "Web UI (optional, from another device): http://flipos.local:8080/?token=$(cat /etc/flipos/token)"
-sleep 2; curl -s -o /dev/null -w "Web UI self-test: HTTP %{http_code} (want 200)\n" http://127.0.0.1:8080/ 2>/dev/null || echo "Web UI self-test: daemon not answering yet - check: sudo journalctl -u flipos-daemon -n 30"
+sleep 2; T=/tmp/flipos-selftest.$$; curl -s -o "$T" -w "Web UI self-test: HTTP %{http_code} (want 200)\n" http://127.0.0.1:8080/ 2>/dev/null || echo "Web UI self-test: daemon not answering yet - check: sudo journalctl -u flipos-daemon -n 30"; rm -f "$T"   # body to a temp file: -o /dev/null fails when /dev/null rejects writes
