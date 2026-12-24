@@ -6,18 +6,24 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")" && pwd)"
 
 apt_refresh() { apt-get update || echo "WARNING: apt-get update failed - using the lists already on the Pi"; }   # a broken PackageKit post-invoke hook makes apt-get update fail after a good refresh; that must not stop the install
-# required packages (install aborts here if any is missing, so you never end up without Kodi)
+# required packages (install aborts here if any is missing, so you never end up without Kodi). A broken PackageKit post-invoke hook also makes
+# apt-get install exit with an error after the packages are really in (like apt-get update above), so check dpkg instead of trusting its exit code.
+REQ="network-manager iw nmap dnsutils traceroute whois iperf3 curl rtl-sdr alsa-utils ffmpeg gnupg kodi cage xwayland cec-utils python3-spidev python3-evdev python3-pil python3-numpy python3-gpiozero python3-lgpio fonts-dejavu-core"
 apt_refresh
-apt-get install -y network-manager iw nmap dnsutils traceroute whois iperf3 curl rtl-sdr alsa-utils ffmpeg gnupg \
-  kodi cage xwayland cec-utils \
-  python3-spidev python3-evdev python3-pil python3-numpy python3-gpiozero python3-lgpio fonts-dejavu-core
+apt-get install -y $REQ || echo "WARNING: apt-get install reported an error - checking that every required package is installed"
+MISSING=""
+for p in $REQ; do
+  case "$p" in dnsutils) q=bind9-dnsutils;; *) q=$p;; esac      # trixie: dnsutils is only a name; the real package is bind9-dnsutils
+  dpkg -s "$q" >/dev/null 2>&1 || MISSING="$MISSING $p"
+done
+[ -z "$MISSING" ] || { echo "ERROR: these required packages are not installed:$MISSING"; exit 1; }
 
 # optional packages: installed only if this Pi OS release has them (names differ between releases)
 OPT=""; SKIP=""
 for p in v4l-utils pulseaudio-utils libcec6 libcec7 lightdm labwc raspberrypi-ui-mods rpd-wayland-core rpd-common lxterminal pcmanfm wf-panel-pi chromium; do
   if apt-cache policy "$p" 2>/dev/null | grep -q 'Candidate: [^(]'; then OPT="$OPT $p"; else SKIP="$SKIP $p"; fi
 done
-for p in $OPT; do apt-get install -y "$p" || echo "WARNING: $p failed to install"; done
+for p in $OPT; do apt-get install -y "$p" || dpkg -s "$p" >/dev/null 2>&1 || echo "WARNING: $p failed to install"; done
 [ -n "$SKIP" ] && echo "Not available on this release (skipped):$SKIP"
 dpkg -s lightdm >/dev/null 2>&1 || echo "WARNING: lightdm missing - HDMI desktop will not work"
 for p in kodi cage xwayland; do dpkg -s "$p" >/dev/null 2>&1 || { echo "ERROR: $p did not install"; exit 1; }; done
